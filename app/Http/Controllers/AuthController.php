@@ -2,6 +2,9 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\SecurityAudit;
+use App\Services\UserSessions;
+use App\Services\TwoFactor;
 use Illuminate\Http\Request;
 use App\Models\User;
 use App\Helpers\JwtHelper;
@@ -19,13 +22,17 @@ class AuthController extends Controller
     /**
      * Helper to generate Access and Refresh tokens for a user
      */
-    private function generateTokens(User $user)
+    private function generateTokens(User $user, ?string $sessionId = null)
     {
         $payload = [
             'userId' => (string) $user->id,
             'email' => $user->email,
             'role' => $user->role,
         ];
+        // Server-side session (UserSessions): Force Logout and idle timeout.
+        if ($sessionId) {
+            $payload['sid'] = $sessionId;
+        }
 
         // Access token expires in 1h (12h for custodians/instructors)
         $expiresIn = '1h';
@@ -91,32 +98,65 @@ class AuthController extends Controller
         }
 
         $email = strtolower(trim($request->email));
+
+        // Too many rejected attempts on this account recently: refuse without
+        // checking the password, so it cannot be guessed by brute force.
+        if (SecurityAudit::isLockedOut($email)) {
+            SecurityAudit::recordFailedLogin($email, 'too_many_attempts', $request);
+            return response()->json([
+                'error' => 'Too many failed sign-in attempts. Try again in ' . SecurityAudit::LOCKOUT_MINUTES . ' minutes.',
+            ], 429);
+        }
+
         $user = User::where('email', $email)->first();
 
+        // The same message for every rejection, so it does not reveal which
+        // accounts exist; the recorded reason is for the Security page only.
         if (!$user) {
+            SecurityAudit::recordFailedLogin($email, 'user_not_found', $request);
             return response()->json(['error' => 'Invalid credentials'], 401);
         }
 
         if (!$user->is_active) {
+            SecurityAudit::recordFailedLogin($email, 'account_disabled', $request);
             return response()->json(['error' => 'Invalid credentials'], 401);
         }
 
         // Check password
         if (!Hash::check($request->password, $user->password)) {
+            SecurityAudit::recordFailedLogin($email, 'invalid_password', $request);
             return response()->json(['error' => 'Invalid credentials'], 401);
         }
 
         // Email verification for students
         if ($user->role === 'student' && !$user->email_verified) {
+            SecurityAudit::recordFailedLogin($email, 'email_not_verified', $request);
             return response()->json(['error' => 'Email not verified'], 401);
         }
 
+        // Two-step sign-in (Security page): the password alone is not enough;
+        // the sign-in finishes in verifyTwoFactor once the emailed code is entered.
+        if (TwoFactor::required()) {
+            return TwoFactor::begin($user, $request, (bool) $request->rememberMe);
+        }
+
+        return $this->completeLogin($user, $request, (bool) $request->rememberMe);
+    }
+
+    /**
+     * Password (and code, when required) accepted: record the sign-in and
+     * issue the session's tokens.
+     */
+    private function completeLogin(User $user, Request $request, bool $remember)
+    {
         // Update last login
         $user->last_login = Carbon::now();
         $user->save();
+        SecurityAudit::recordAuth('login', $user, $request);
 
         // Generate JWTs
-        $tokens = $this->generateTokens($user);
+        $sessionId = UserSessions::start($user, $request, $remember);
+        $tokens = $this->generateTokens($user, $sessionId);
 
         $response = [
             'success' => true,
@@ -135,6 +175,7 @@ class AuthController extends Controller
                 // True for accounts created with a starting password: the app
                 // sends them to choose their own before anything else.
                 'mustChangePassword' => (bool) $user->must_change_password,
+                'sessionIdleTimeoutMinutes' => $remember ? null : UserSessions::idleTimeoutMinutes(),
             ]
         ];
 
@@ -153,12 +194,46 @@ class AuthController extends Controller
         $response['refreshToken'] = $tokens['refreshToken'];
 
         // If rememberMe, generate remember_me token
-        if ($request->rememberMe) {
+        if ($remember) {
             $rememberToken = $this->createRememberToken($user, $request);
             $response['rememberToken'] = $rememberToken;
         }
 
         return response()->json($response);
+    }
+
+    /**
+     * POST /api/auth/2fa/verify — second step of sign-in: the emailed code.
+     */
+    public function verifyTwoFactor(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            'challengeId' => 'required|string|max:64',
+            'code' => 'required|string|max:12',
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['error' => 'Enter the 6-digit code.'], 400);
+        }
+
+        $result = TwoFactor::verify($request->challengeId, preg_replace('/\D/', '', $request->code), $request);
+        if ($result instanceof \Illuminate\Http\JsonResponse) {
+            return $result;
+        }
+
+        [$user, $remember] = $result;
+        return $this->completeLogin($user, $request, $remember);
+    }
+
+    /**
+     * POST /api/auth/2fa/resend — send a new code for a pending sign-in.
+     */
+    public function resendTwoFactor(Request $request)
+    {
+        $validator = Validator::make($request->all(), ['challengeId' => 'required|string|max:64']);
+        if ($validator->fails()) {
+            return response()->json(['error' => 'Missing sign-in reference.'], 400);
+        }
+        return TwoFactor::resend($request->challengeId);
     }
 
     /**
@@ -258,6 +333,11 @@ class AuthController extends Controller
                 ? $user->onboarding_completed_at->toIso8601String()
                 : null,
             'mustChangePassword' => (bool) $user->must_change_password,
+            // Minutes without activity before this session is signed out;
+            // null for "Keep me signed in" sessions, which are exempt.
+            'sessionIdleTimeoutMinutes' => UserSessions::isRemembered($request->attributes->get('session_id'))
+                ? null
+                : UserSessions::idleTimeoutMinutes(),
         ];
 
         if ($user->role === 'student') {
@@ -332,8 +412,14 @@ class AuthController extends Controller
             return response()->json(['error' => 'User account is inactive or not found'], 401);
         }
 
-        // Generate new access and refresh tokens
-        $tokens = $this->generateTokens($user);
+        // An ended or idle session cannot be renewed. Renewing is not activity.
+        if ($code = UserSessions::check($payload, $user, $request, false)) {
+            return response()->json(['error' => UserSessions::message($code), 'code' => $code], 401);
+        }
+
+        // Generate new access and refresh tokens (same session; tokens from
+        // before sessions were recorded get one now)
+        $tokens = $this->generateTokens($user, $payload['sid'] ?? UserSessions::start($user, $request, false));
 
         return response()->json([
             'success' => true,
@@ -393,9 +479,10 @@ class AuthController extends Controller
         // Rotate token: delete old one, create new one
         DB::table('remember_tokens')->where('id', $tokenDoc->id)->delete();
         $newRememberToken = $this->createRememberToken($user, $request);
+        SecurityAudit::recordAuth('login', $user, $request);
 
-        // Generate JWT tokens
-        $tokens = $this->generateTokens($user);
+        // Generate JWT tokens ("Keep me signed in" session)
+        $tokens = $this->generateTokens($user, UserSessions::start($user, $request, true));
 
         $userResponse = [
             'id' => (string) $user->id,
@@ -551,7 +638,13 @@ class AuthController extends Controller
     public function logout(Request $request)
     {
         $user = Auth::user();
-        
+        if ($user) {
+            SecurityAudit::recordAuth('logout', $user, $request);
+        }
+        if ($sid = $request->attributes->get('session_id')) {
+            UserSessions::revoke($sid, 'signed_out');
+        }
+
         // Revoke the remember token from database if it's sent
         $rememberTokenStr = $request->cookie('remember_me');
         if ($rememberTokenStr) {

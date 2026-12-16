@@ -119,6 +119,14 @@ class SupportTicketController extends Controller
         $user = auth()->user();
         $now = Carbon::now();
 
+        // A ticket is between its owner and the superadmin.
+        if (!$ticket) {
+            return response()->json(['error' => 'Ticket not found'], 404);
+        }
+        if ($user->role !== 'superadmin' && (string) $ticket->student_id !== (string) $user->id) {
+            return response()->json(['error' => 'Forbidden'], 403);
+        }
+
         if ($request->boolean('markRead', false)) {
             if ($user->role === 'superadmin') {
                 $ticket->unread_by_superadmin = 0;

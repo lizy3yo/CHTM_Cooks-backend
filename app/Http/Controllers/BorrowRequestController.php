@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\StockLedger;
 use Illuminate\Http\Request;
 use App\Models\BorrowRequest;
 use App\Models\BorrowRequestItem;
@@ -192,6 +193,42 @@ class BorrowRequestController extends Controller
         return response()->json(['error' => 'You do not have permission to perform this action.'], 403);
     }
 
+    /** Statuses before the items leave the lab. */
+    private const BEFORE_PICKUP = ['pending_instructor', 'pending_appeal', 'approved_instructor', 'ready_for_pickup'];
+
+    private const STATUS_WORDS = [
+        'pending_instructor' => 'under review',
+        'pending_appeal' => 'under appeal',
+        'approved_instructor' => 'being prepared',
+        'ready_for_pickup' => 'ready for pickup',
+        'borrowed' => 'borrowed',
+        'pending_return' => 'waiting for its return check',
+        'returned' => 'returned',
+        'missing' => 'marked missing',
+        'resolved' => 'resolved',
+        'rejected' => 'declined',
+        'cancelled' => 'cancelled',
+        'expired' => 'expired',
+    ];
+
+    /**
+     * Each step runs only from the right stage, so a double click, a stale
+     * screen or a replayed offline action can't repeat it (and move stock
+     * twice) or run it out of order.
+     */
+    private function wrongStage(BorrowRequest $req, array $allowed, string $action): ?\Illuminate\Http\JsonResponse
+    {
+        if (in_array($req->status, $allowed, true)) {
+            return null;
+        }
+        $now = self::STATUS_WORDS[$req->status] ?? str_replace('_', ' ', (string) $req->status);
+        return response()->json([
+            'error' => "This request can't be {$action} because it is {$now}. Refresh to see its latest status.",
+            'code' => 'WRONG_STAGE',
+            'status' => $req->status,
+        ], 409);
+    }
+
     private function isOwner($user, BorrowRequest $req): bool
     {
         return $user->role === 'student' && (string) $req->student_id === (string) $user->id;
@@ -324,14 +361,32 @@ class BorrowRequestController extends Controller
         if ($request->filled('search')) {
             $searchVal = trim((string) $request->search);
             $like = '%' . mb_strtolower($searchVal) . '%';
-            $query->where(function ($q) use ($like) {
+            // A request code (REQ-00012 or 12) matches that request too.
+            $idMatch = preg_match('/^(?:req-?)?0*(\d+)$/i', $searchVal, $m) ? (int) $m[1] : null;
+            $query->where(function ($q) use ($like, $idMatch) {
                 $q->whereRaw('LOWER(purpose) LIKE ?', [$like])
                     ->orWhereHas('student', function ($sq) use ($like) {
                         $sq->whereRaw('LOWER(first_name) LIKE ?', [$like])
                             ->orWhereRaw('LOWER(last_name) LIKE ?', [$like])
                             ->orWhereRaw('LOWER(email) LIKE ?', [$like]);
-                    });
+                        // "juan dela cruz": first word in the first name, the rest in the last name
+                        $words = preg_split('/\s+/', trim(trim($like, '%')), 2);
+                        if (count($words) === 2) {
+                            $sq->orWhere(fn ($n) => $n->whereRaw('LOWER(first_name) LIKE ?', [$words[0] . '%'])
+                                ->whereRaw('LOWER(last_name) LIKE ?', [$words[1] . '%']));
+                        }
+                    })
+                    ->orWhereHas('items', fn ($iq) => $iq->whereRaw('LOWER(name) LIKE ?', [$like]));
+                if ($idMatch) $q->orWhere('id', $idMatch);
             });
+        }
+
+        // Created-date range (yyyy-mm-dd, inclusive), used by Processed Transactions.
+        if ($request->filled('from')) {
+            $query->where('created_at', '>=', \Carbon\Carbon::parse($request->input('from'))->startOfDay());
+        }
+        if ($request->filled('to')) {
+            $query->where('created_at', '<=', \Carbon\Carbon::parse($request->input('to'))->endOfDay());
         }
 
         // `since` narrows this to rows the caller has not seen; `total` still
@@ -372,7 +427,81 @@ class BorrowRequestController extends Controller
         return response()->json($this->transformBorrowRequest($req));
     }
 
+    // create() is split into the helpers below so each stays small enough for
+    // static analysis (Intelephense gives up type inference on large methods).
     public function create(Request $request)
+    {
+        $invalid = $this->validateCreateInput($request);
+        if ($invalid) {
+            return $invalid;
+        }
+
+        $user = auth()->user();
+
+        $blocked = $this->borrowingBlockedResponse($user);
+        if ($blocked) {
+            return $blocked;
+        }
+
+        // Get class instructors to route the request to
+        $class = ClassCode::with('instructors')->find($request->classCodeId);
+        $instructorId = $class->instructors->first()?->id;
+
+        // Availability is judged against the booked day, not today's shelf count:
+        // units out on loan today may well be back by then, and units booked for
+        // that day are unavailable even while still on the shelf.
+        //
+        // Every line is checked before anything is written — bailing out midway
+        // would leave an empty pending request behind, which then blocks the
+        // student from submitting again.
+        $requestedIds = collect($request->items)->pluck('itemId')->map(fn ($id) => (int) $id)->all();
+        $inventory = InventoryItem::whereIn('id', $requestedIds)->get();
+        $bookedDate = Carbon::parse($request->borrowDate)->toDateString();
+
+        $shortfall = $this->requestedItemsShortfall($request->items, $inventory, $bookedDate);
+        if ($shortfall) {
+            return response()->json(['error' => $shortfall], 400);
+        }
+
+        $borrowRequest = BorrowRequest::create([
+            'student_id' => $user->id,
+            'instructor_id' => $instructorId,
+            'class_code_id' => $request->classCodeId,
+            'purpose' => $request->purpose,
+            'usage_location' => $request->usageLocation ?? 'school',
+            'borrow_date' => Carbon::parse($request->borrowDate),
+            'return_date' => Carbon::parse($request->returnDate),
+            'status' => 'pending_instructor',
+            'created_by' => $user->id,
+        ]);
+
+        // Create borrow request items
+        foreach ($request->items as $itemInput) {
+            $invItem = $inventory->firstWhere('id', (int) $itemInput['itemId']);
+
+            BorrowRequestItem::create([
+                'borrow_request_id' => $borrowRequest->id,
+                'item_id' => $invItem->id,
+                'name' => $invItem->name,
+                'quantity' => $itemInput['quantity'],
+                'category' => $invItem->category,
+                'picture' => $invItem->picture,
+            ]);
+        }
+
+        BorrowRequestEvent::record($borrowRequest, 'submitted', $user);
+
+        // Send notifications
+        NotificationService::notifyBorrowRequestLifecycle($borrowRequest, 'submitted');
+
+        return response()->json($this->transformBorrowRequest($borrowRequest), 201);
+    }
+
+    /**
+     * Validates a new borrow request. Returns the 400 response to send, or
+     * null when the input is acceptable.
+     */
+    private function validateCreateInput(Request $request): ?\Illuminate\Http\JsonResponse
     {
         // Bookings open tomorrow and close at the end of the day after tomorrow.
         // The student form already enforces this window, but a stale page or a
@@ -410,8 +539,15 @@ class BorrowRequestController extends Controller
             ], 400);
         }
 
-        $user = auth()->user();
+        return null;
+    }
 
+    /**
+     * Account-level reasons a student may not submit a new request right now.
+     * Returns the 403 response to send, or null when borrowing is allowed.
+     */
+    private function borrowingBlockedResponse(User $user): ?\Illuminate\Http\JsonResponse
+    {
         // Roster students borrow only while officially enrolled. Accounts with
         // no enrollment status on record (self-registered) are not affected.
         if ($user->role === 'student' && $user->enrollment_status && $user->enrollment_status !== 'Officially Enrolled') {
@@ -457,69 +593,32 @@ class BorrowRequestController extends Controller
             return response()->json(['error' => 'You have outstanding replacement obligations for missing or damaged items. Please process and settle them before submitting new borrow requests.'], 403);
         }
 
-        // Get class instructors to route the request to
-        $class = ClassCode::with('instructors')->find($request->classCodeId);
-        $instructorId = $class->instructors->first()?->id;
+        return null;
+    }
 
-        // Availability is judged against the booked day, not today's shelf count:
-        // units out on loan today may well be back by then, and units booked for
-        // that day are unavailable even while still on the shelf.
-        //
-        // Every line is checked before anything is written — bailing out midway
-        // would leave an empty pending request behind, which then blocks the
-        // student from submitting again.
-        $requestedIds = collect($request->items)->pluck('itemId')->map(fn ($id) => (int) $id)->all();
-        $inventory = InventoryItem::whereIn('id', $requestedIds)->get();
-        $bookedDate = Carbon::parse($request->borrowDate)->toDateString();
+    /**
+     * First requested line that cannot be covered on the booked day, as a
+     * ready-to-show message, or null when everything fits. Required items are
+     * exempt — they are always issued regardless of stock.
+     */
+    private function requestedItemsShortfall(array $items, $inventory, string $bookedDate): ?string
+    {
         $availability = AvailabilityService::forDates($inventory, [$bookedDate]);
 
-        foreach ($request->items as $itemInput) {
+        foreach ($items as $itemInput) {
             $invItem = $inventory->firstWhere('id', (int) $itemInput['itemId']);
             if (!$invItem) {
-                return response()->json(['error' => 'One of the requested items no longer exists.'], 400);
+                return 'One of the requested items no longer exists.';
             }
 
             $available = $availability[(int) $itemInput['itemId']][$bookedDate]['free'] ?? 0;
             if ($available < $itemInput['quantity'] && !$invItem->is_required) {
-                return response()->json([
-                    'error' => "Only {$available} × {$invItem->name} available on "
-                        . Carbon::parse($bookedDate)->format('M j') . "."
-                ], 400);
+                return "Only {$available} × {$invItem->name} available on "
+                    . Carbon::parse($bookedDate)->format('M j') . ".";
             }
         }
 
-        $borrowRequest = BorrowRequest::create([
-            'student_id' => $user->id,
-            'instructor_id' => $instructorId,
-            'class_code_id' => $request->classCodeId,
-            'purpose' => $request->purpose,
-            'usage_location' => $request->usageLocation ?? 'school',
-            'borrow_date' => Carbon::parse($request->borrowDate),
-            'return_date' => Carbon::parse($request->returnDate),
-            'status' => 'pending_instructor',
-            'created_by' => $user->id,
-        ]);
-
-        // Create borrow request items
-        foreach ($request->items as $itemInput) {
-            $invItem = $inventory->firstWhere('id', (int) $itemInput['itemId']);
-
-            BorrowRequestItem::create([
-                'borrow_request_id' => $borrowRequest->id,
-                'item_id' => $invItem->id,
-                'name' => $invItem->name,
-                'quantity' => $itemInput['quantity'],
-                'category' => $invItem->category,
-                'picture' => $invItem->picture,
-            ]);
-        }
-
-        BorrowRequestEvent::record($borrowRequest, 'submitted', $user);
-
-        // Send notifications
-        NotificationService::notifyBorrowRequestLifecycle($borrowRequest, 'submitted');
-
-        return response()->json($this->transformBorrowRequest($borrowRequest), 201);
+        return null;
     }
 
     /**
@@ -615,22 +714,33 @@ class BorrowRequestController extends Controller
             return $this->forbidden();
         }
 
-        // Pending requests hold no stock, so availability is settled here: the
-        // first approval for a given day takes the units, later ones are told
-        // there are none left.
-        if ($req->borrow_date) {
-            $shortfall = $this->findAvailabilityShortfall($req);
-            if ($shortfall) {
-                return response()->json(['error' => $shortfall], 409);
-            }
-        }
-
         $user = auth()->user();
 
-        $req->status = 'approved_instructor';
-        $req->approved_at = Carbon::now();
-        $req->updated_by = $user->id;
-        $req->save();
+        // Pending requests hold no stock, so availability is settled here: the
+        // first approval for a given day takes the units, later ones are told
+        // there are none left. The request and its items are locked so two
+        // approvals at the same moment can't both take the last units.
+        $blocked = DB::transaction(function () use (&$req, $user) {
+            $req = BorrowRequest::with('items')->lockForUpdate()->find($req->id);
+            if ($wrong = $this->wrongStage($req, ['pending_instructor', 'pending_appeal'], 'approved')) {
+                return $wrong;
+            }
+            InventoryItem::whereIn('id', $req->items->pluck('item_id')->filter()->all())->lockForUpdate()->get();
+            if ($req->borrow_date) {
+                $shortfall = $this->findAvailabilityShortfall($req);
+                if ($shortfall) {
+                    return response()->json(['error' => $shortfall], 409);
+                }
+            }
+            $req->status = 'approved_instructor';
+            $req->approved_at = Carbon::now();
+            $req->updated_by = $user->id;
+            $req->save();
+            return null;
+        });
+        if ($blocked) {
+            return $blocked;
+        }
 
         BorrowRequestEvent::record($req, 'approved', $user);
 
@@ -649,6 +759,9 @@ class BorrowRequestController extends Controller
 
         if (!$this->canReview(auth()->user(), $req)) {
             return $this->forbidden();
+        }
+        if ($wrong = $this->wrongStage($req, self::BEFORE_PICKUP, 'declined')) {
+            return $wrong;
         }
 
         $validator = Validator::make($request->all(), [
@@ -687,6 +800,10 @@ class BorrowRequestController extends Controller
         if (!$this->canCancel(auth()->user(), $req)) {
             return $this->forbidden();
         }
+        // Once the items have left the lab, they must come back through a return.
+        if ($wrong = $this->wrongStage($req, self::BEFORE_PICKUP, 'cancelled')) {
+            return $wrong;
+        }
 
         $user = auth()->user();
 
@@ -712,6 +829,9 @@ class BorrowRequestController extends Controller
 
         if (!$this->isOwner(auth()->user(), $req)) {
             return $this->forbidden();
+        }
+        if ($wrong = $this->wrongStage($req, ['rejected'], 'appealed')) {
+            return $wrong;
         }
 
         $validator = Validator::make($request->all(), [
@@ -755,6 +875,10 @@ class BorrowRequestController extends Controller
             return $this->forbidden();
         }
 
+        if ($wrong = $this->wrongStage($req, ['approved_instructor'], 'marked ready for pickup')) {
+            return $wrong;
+        }
+
         $user = auth()->user();
 
         $req->status = 'ready_for_pickup';
@@ -778,7 +902,7 @@ class BorrowRequestController extends Controller
      * the item so a custodian can see and clear it rather than having to notice
      * a silently wrong total.
      */
-    private function logStockDiscrepancy(InventoryItem $item, int $shortfall, BorrowRequest $req): void
+    private function logStockDiscrepancy(InventoryItem $item, int $shortfall, BorrowRequest $req, ?object $movement = null): void
     {
         $user = auth()->user();
 
@@ -792,11 +916,11 @@ class BorrowRequestController extends Controller
             'user_role' => $user->role ?? 'system',
             'changes' => [
                 'shortfall' => $shortfall,
-                'quantityBefore' => (int) $item->getOriginal('quantity'),
-                'donationsBefore' => (int) $item->getOriginal('donations'),
+                'quantityBefore' => $movement ? (int) $movement->quantity_before : (int) $item->getOriginal('quantity'),
+                'donationsBefore' => $movement ? (int) $movement->donations_before : (int) $item->getOriginal('donations'),
             ],
             'metadata' => [
-                'reason' => 'Pickup exceeded recorded stock',
+                'reason' => 'Pickup exceeded the recorded count',
                 'borrowRequestId' => $item->id ? $req->id : null,
                 'requestCode' => 'REQ-' . strtoupper(substr((string) $req->id, -6)),
             ],
@@ -819,42 +943,44 @@ class BorrowRequestController extends Controller
 
         $user = auth()->user();
 
-        // Adjust stocks in inventory
-        foreach ($req->items as $borrowItem) {
-            $invItem = InventoryItem::find($borrowItem->item_id);
-            if ($invItem) {
-                // Deduct from quantity first, then donations.
-                //
-                // Stock is a physical count and cannot go below zero. Handing
-                // over more than the records show means the records were wrong,
-                // not that negative stock exists — so the columns floor at zero
-                // and the unaccounted units are recorded as a discrepancy for a
-                // custodian to reconcile. Previously `donations` was decremented
-                // with no floor, which silently left items sitting at -1.
-                $qtyToDeduct = (int) $borrowItem->quantity;
-
-                $fromQuantity = min($qtyToDeduct, max(0, (int) $invItem->quantity));
-                $remainder = $qtyToDeduct - $fromQuantity;
-
-                $fromDonations = min($remainder, max(0, (int) $invItem->donations));
-                $shortfall = $remainder - $fromDonations;
-
-                $invItem->quantity = max(0, (int) $invItem->quantity) - $fromQuantity;
-                $invItem->donations = max(0, (int) $invItem->donations) - $fromDonations;
-
-                if ($shortfall > 0) {
-                    $invItem->stock_discrepancy = (int) $invItem->stock_discrepancy + $shortfall;
-                    $this->logStockDiscrepancy($invItem, $shortfall, $req);
-                }
-
-                $invItem->save();
+        // Hand-over: the request is locked and checked so a double click or a
+        // replayed action takes the stock only once. Units come off the shelf
+        // through the stock ledger (school units first, then donated units);
+        // stock never goes below zero, and units handed over beyond the
+        // recorded count are kept as a discrepancy for a custodian to check.
+        $blocked = DB::transaction(function () use (&$req, $user) {
+            $req = BorrowRequest::with('items')->lockForUpdate()->find($req->id);
+            if ($wrong = $this->wrongStage($req, ['ready_for_pickup', 'approved_instructor'], 'handed over')) {
+                return $wrong;
             }
+            $code = 'REQ-' . strtoupper(substr((string) $req->id, -6));
+            foreach ($req->items as $borrowItem) {
+                $invItem = InventoryItem::lockForUpdate()->find($borrowItem->item_id);
+                if (!$invItem) {
+                    continue;
+                }
+                $result = StockLedger::apply($invItem, -((int) $borrowItem->quantity), 'pickup', [
+                    'reason' => 'Picked up by the student',
+                    'sourceType' => 'borrow_request',
+                    'sourceId' => $req->id,
+                    'sourceLabel' => $code,
+                    'user' => $user,
+                ]);
+                if ($result['shortfall'] > 0) {
+                    $invItem->stock_discrepancy = (int) $invItem->stock_discrepancy + $result['shortfall'];
+                    $invItem->save();
+                    $this->logStockDiscrepancy($invItem, $result['shortfall'], $req, $result['movement']);
+                }
+            }
+            $req->status = 'borrowed';
+            $req->picked_up_at = Carbon::now();
+            $req->updated_by = $user->id;
+            $req->save();
+            return null;
+        });
+        if ($blocked) {
+            return $blocked;
         }
-
-        $req->status = 'borrowed';
-        $req->picked_up_at = Carbon::now();
-        $req->updated_by = $user->id;
-        $req->save();
 
         BorrowRequestEvent::record($req, 'picked_up', $user);
 
@@ -873,6 +999,11 @@ class BorrowRequestController extends Controller
 
         if (!$this->canReturn(auth()->user(), $req)) {
             return $this->forbidden();
+        }
+
+        // Only items that have been handed over can be returned.
+        if ($wrong = $this->wrongStage($req, ['borrowed'], 'returned')) {
+            return $wrong;
         }
 
         $user = auth()->user();
@@ -903,6 +1034,13 @@ class BorrowRequestController extends Controller
 
         $user = auth()->user();
 
+        // Only items that left the lab can go missing; locked so it is done once.
+        $blocked = DB::transaction(function () use (&$req, $user) {
+        $req = BorrowRequest::with('items')->lockForUpdate()->find($req->id);
+        if ($wrong = $this->wrongStage($req, BorrowRequest::OUT_STATUSES, 'marked missing')) {
+            return $wrong;
+        }
+
         $req->status = 'missing';
         $req->missing_at = Carbon::now();
         $req->updated_by = $user->id;
@@ -927,6 +1065,11 @@ class BorrowRequestController extends Controller
                 'due_date' => Carbon::now()->addDays(7),
                 'created_by' => $user->id,
             ]);
+        }
+        return null;
+        });
+        if ($blocked) {
+            return $blocked;
         }
 
         BorrowRequestEvent::record($req, 'missing', $user);
@@ -1006,105 +1149,136 @@ class BorrowRequestController extends Controller
         $obligationsCreated = 0;
         $hasIssues = false;
 
-        $req->load(['student', 'instructor']);
-        $studentName = $req->student ? ($req->student->first_name . ' ' . $req->student->last_name) : 'Unknown';
-        $leaderName = $req->instructor ? ($req->instructor->first_name . ' ' . $req->instructor->last_name) : 'Unknown';
-        $sessionDate = $req->borrow_date ? Carbon::parse($req->borrow_date)->format('Y-m-d') : 'Unknown';
-
-        foreach ($request->items as $inspectInput) {
-            $borrowItem = BorrowRequestItem::where('borrow_request_id', $req->id)
-                ->where('item_id', $inspectInput['itemId'])
-                ->first();
-
-            if (!$borrowItem) {
-                continue;
-            }
-
-            $quantity = (int) $borrowItem->quantity;
-
-            // Unit counts. Older clients send only a status and one affected
-            // quantity, which is then counted wholly under that status.
-            if (isset($inspectInput['damagedQuantity']) || isset($inspectInput['missingQuantity'])) {
-                $damaged = min($quantity, (int) ($inspectInput['damagedQuantity'] ?? 0));
-                $missing = min($quantity - $damaged, (int) ($inspectInput['missingQuantity'] ?? 0));
-            } else {
-                $affected = $inspectInput['status'] === 'good'
-                    ? 0
-                    : min($quantity, (int) ($inspectInput['replacementQuantity'] ?? $quantity));
-                $damaged = $inspectInput['status'] === 'damaged' ? $affected : 0;
-                $missing = $inspectInput['status'] === 'missing' ? $affected : 0;
-            }
-            $good = $quantity - $damaged - $missing;
-            $over = (int) ($inspectInput['additionalReturned'] ?? 0);
-            $status = $missing > 0 ? 'missing' : ($damaged > 0 ? 'damaged' : 'good');
-
-            $remarks = $inspectInput['notes'] ?? '';
-            $formattedNotes = null;
-            if ($status !== 'good') {
-                $formattedNotes = "Student: {$studentName} | Leader/Instructor: {$leaderName} | Lab Session Date: {$sessionDate} | Remarks: " . ($remarks ?: 'No remarks provided');
-            }
-
-            $dueDate = isset($inspectInput['dueDate']) ? Carbon::parse($inspectInput['dueDate']) : null;
-
-            $borrowItem->inspection_status = $status;
-            $borrowItem->inspection_date = Carbon::now();
-            $borrowItem->inspected_by = $user->id;
-            $borrowItem->inspection_notes = $formattedNotes ?: ($remarks ?: null);
-            $borrowItem->replacement_quantity = ($damaged + $missing) ?: null;
-            $borrowItem->due_date = $dueDate;
-
-            if (self::hasInspectionDetail()) {
-                $borrowItem->good_quantity = $good;
-                $borrowItem->damaged_quantity = $damaged;
-                $borrowItem->missing_quantity = $missing;
-                $borrowItem->over_returned_quantity = $over;
-                $borrowItem->inspection_remarks = $inspectInput['remarks'] ?? null;
-                $borrowItem->inspection_photos = array_values($inspectInput['photos'] ?? []);
-            }
-            $borrowItem->save();
-
-            // Every unit that physically came back in usable condition goes
-            // back on the shelf, including the good part of a line that also
-            // had damage, and any extra units handed in.
-            $restock = $good + $over;
-            if ($restock > 0) {
-                InventoryItem::where('id', $borrowItem->item_id)->increment('quantity', $restock);
-            }
-
-            // One obligation per kind of loss, so a line with both damaged and
-            // missing units reports each under its own name.
-            foreach (['damaged' => $damaged, 'missing' => $missing] as $type => $units) {
-                if ($units <= 0) {
-                    continue;
+        try {
+            DB::transaction(function () use (&$req, $request, $user, &$obligationsCreated, &$hasIssues) {
+                // Locked and re-checked: two submissions at the same moment
+                // must not restock the same units twice.
+                $req = BorrowRequest::lockForUpdate()->find($req->id);
+                if (!in_array($req->status, BorrowRequest::OUT_STATUSES, true)) {
+                    throw new \DomainException('This request has already been inspected.');
                 }
 
-                $hasIssues = true;
+                $req->load(['student', 'instructor']);
+                $studentName = $req->student ? ($req->student->first_name . ' ' . $req->student->last_name) : 'Unknown';
+                $leaderName = $req->instructor ? ($req->instructor->first_name . ' ' . $req->instructor->last_name) : 'Unknown';
+                $sessionDate = $req->borrow_date ? Carbon::parse($req->borrow_date)->format('Y-m-d') : 'Unknown';
 
-                ReplacementObligation::create([
-                    'borrow_request_id' => $req->id,
-                    'student_id' => $req->student_id,
-                    'item_id' => $borrowItem->item_id,
-                    'item_name' => $borrowItem->name,
-                    'item_category' => $borrowItem->category,
-                    'quantity' => $units,
-                    'type' => $type,
-                    'status' => 'pending',
-                    'amount' => $units,
-                    'amount_paid' => 0,
-                    'resolution_type' => 'replacement',
-                    'incident_date' => Carbon::now(),
-                    'incident_notes' => $formattedNotes ?: 'Damaged or missing during return inspection.',
-                    'due_date' => $dueDate ?? Carbon::now()->addDays(7),
-                    'created_by' => $user->id,
-                ]);
-                $obligationsCreated++;
-            }
+                // Each check answers one line, so two lines of the same item
+                // are each counted, and every line must be checked before the
+                // request can close (otherwise its units would vanish).
+                $lines = BorrowRequestItem::where('borrow_request_id', $req->id)->orderBy('id')->get();
+                $used = [];
+                $pairs = [];
+                foreach ($request->items as $input) {
+                    $line = $lines->first(fn ($l) => !isset($used[$l->id]) && (string) $l->item_id === (string) $input['itemId']);
+                    if ($line) {
+                        $used[$line->id] = true;
+                        $pairs[] = [$line, $input];
+                    }
+                }
+                $unchecked = $lines->filter(fn ($l) => $l->item_id && !isset($used[$l->id]));
+                if ($unchecked->isNotEmpty()) {
+                    throw new \InvalidArgumentException('Check every item before closing the return. Not checked yet: ' . $unchecked->pluck('name')->implode(', ') . '.');
+                }
+
+                foreach ($pairs as [$borrowItem, $inspectInput]) {
+                    $quantity = (int) $borrowItem->quantity;
+
+                    // Unit counts. Older clients send only a status and one affected
+                    // quantity, which is then counted wholly under that status.
+                    if (isset($inspectInput['damagedQuantity']) || isset($inspectInput['missingQuantity'])) {
+                        $damaged = min($quantity, (int) ($inspectInput['damagedQuantity'] ?? 0));
+                        $missing = min($quantity - $damaged, (int) ($inspectInput['missingQuantity'] ?? 0));
+                    } else {
+                        $affected = $inspectInput['status'] === 'good'
+                            ? 0
+                            : min($quantity, (int) ($inspectInput['replacementQuantity'] ?? $quantity));
+                        $damaged = $inspectInput['status'] === 'damaged' ? $affected : 0;
+                        $missing = $inspectInput['status'] === 'missing' ? $affected : 0;
+                    }
+                    $good = $quantity - $damaged - $missing;
+                    $over = (int) ($inspectInput['additionalReturned'] ?? 0);
+                    $status = $missing > 0 ? 'missing' : ($damaged > 0 ? 'damaged' : 'good');
+
+                    $remarks = $inspectInput['notes'] ?? '';
+                    $formattedNotes = null;
+                    if ($status !== 'good') {
+                        $formattedNotes = "Student: {$studentName} | Leader/Instructor: {$leaderName} | Lab Session Date: {$sessionDate} | Remarks: " . ($remarks ?: 'No remarks provided');
+                    }
+
+                    $dueDate = isset($inspectInput['dueDate']) ? Carbon::parse($inspectInput['dueDate']) : null;
+
+                    $borrowItem->inspection_status = $status;
+                    $borrowItem->inspection_date = Carbon::now();
+                    $borrowItem->inspected_by = $user->id;
+                    $borrowItem->inspection_notes = $formattedNotes ?: ($remarks ?: null);
+                    $borrowItem->replacement_quantity = ($damaged + $missing) ?: null;
+                    $borrowItem->due_date = $dueDate;
+
+                    if (self::hasInspectionDetail()) {
+                        $borrowItem->good_quantity = $good;
+                        $borrowItem->damaged_quantity = $damaged;
+                        $borrowItem->missing_quantity = $missing;
+                        $borrowItem->over_returned_quantity = $over;
+                        $borrowItem->inspection_remarks = $inspectInput['remarks'] ?? null;
+                        $borrowItem->inspection_photos = array_values($inspectInput['photos'] ?? []);
+                    }
+                    $borrowItem->save();
+
+                    // Every unit that physically came back in usable condition goes
+                    // back on the shelf, including the good part of a line that also
+                    // had damage, and any extra units handed in.
+                    $restock = $good + $over;
+                    if ($restock > 0 && InventoryItem::withTrashed()->whereKey($borrowItem->item_id)->exists()) {
+                        StockLedger::move((int) $borrowItem->item_id, $restock, 'return', [
+                            'reason' => $over > 0 ? "Returned in good condition ({$over} extra handed in)" : 'Returned in good condition',
+                            'sourceType' => 'borrow_request',
+                            'sourceId' => $req->id,
+                            'sourceLabel' => 'REQ-' . strtoupper(substr((string) $req->id, -6)),
+                            'user' => $user,
+                        ]);
+                    }
+
+                    // One obligation per kind of loss, so a line with both damaged and
+                    // missing units reports each under its own name.
+                    foreach (['damaged' => $damaged, 'missing' => $missing] as $type => $units) {
+                        if ($units <= 0) {
+                            continue;
+                        }
+
+                        $hasIssues = true;
+
+                        ReplacementObligation::create([
+                            'borrow_request_id' => $req->id,
+                            'student_id' => $req->student_id,
+                            'item_id' => $borrowItem->item_id,
+                            'item_name' => $borrowItem->name,
+                            'item_category' => $borrowItem->category,
+                            'quantity' => $units,
+                            'type' => $type,
+                            'status' => 'pending',
+                            'amount' => $units,
+                            'amount_paid' => 0,
+                            'resolution_type' => 'replacement',
+                            'incident_date' => Carbon::now(),
+                            'incident_notes' => $formattedNotes ?: 'Damaged or missing during return inspection.',
+                            'due_date' => $dueDate ?? Carbon::now()->addDays(7),
+                            'created_by' => $user->id,
+                        ]);
+                        $obligationsCreated++;
+                    }
+                }
+
+                $req->status = $hasIssues ? 'missing' : 'returned';
+                $req->returned_at = Carbon::now();
+                $req->updated_by = $user->id;
+                $req->save();
+            });
+        } catch (\DomainException $e) {
+            return response()->json(['error' => $e->getMessage(), 'code' => 'WRONG_STAGE'], 409);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['error' => $e->getMessage()], 422);
         }
-
-        $req->status = $hasIssues ? 'missing' : 'returned';
-        $req->returned_at = Carbon::now();
-        $req->updated_by = $user->id;
-        $req->save();
 
         BorrowRequestEvent::record($req, 'inspected', $user, null, [
             'outcome' => $hasIssues ? 'item_issue' : 'returned',

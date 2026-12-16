@@ -5,6 +5,9 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use App\Models\WalkInTransaction;
 use App\Models\WalkInTransactionItem;
+use App\Models\InventoryItem;
+use App\Services\AvailabilityService;
+use App\Services\StockLedger;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Log;
 use Carbon\Carbon;
@@ -140,8 +143,45 @@ class WalkInTransactionController extends Controller
             return response()->json(['error' => 'Validation failed', 'details' => $validator->errors()], 400);
         }
 
+        // Units per catalog item (free-text items carry no stock).
+        $wanted = [];
+        foreach ($request->input('items') as $line) {
+            if (is_numeric($line['itemId'] ?? null)) {
+                $wanted[(int) $line['itemId']] = ($wanted[(int) $line['itemId']] ?? 0) + (int) $line['quantity'];
+            }
+        }
+
         try {
-            $transaction = DB::transaction(function () use ($request, $user) {
+            $transaction = DB::transaction(function () use ($request, $user, $wanted) {
+                // Lock the items so two checkouts can't take the same units,
+                // then make sure the units are on the shelf and not promised
+                // to an approved request between now and the return date.
+                $items = InventoryItem::whereIn('id', array_keys($wanted))->lockForUpdate()->get()->keyBy('id');
+                $from = Carbon::today();
+                $until = Carbon::parse($request->input('returnDate'))->startOfDay();
+                $dates = [];
+                for ($d = $from->copy(); $d->lte($until) && count($dates) < 62; $d->addDay()) {
+                    $dates[] = $d->toDateString();
+                }
+                $dates = $dates ?: [$from->toDateString()];
+                $availability = AvailabilityService::forDates($items->values(), $dates);
+                foreach ($wanted as $itemId => $units) {
+                    $item = $items[$itemId] ?? null;
+                    if (!$item) {
+                        throw new \DomainException('An item in this checkout is no longer in the inventory.');
+                    }
+                    $onShelf = max(0, (int) $item->quantity) + max(0, (int) $item->donations);
+                    $free = $onShelf;
+                    foreach ($availability[$itemId] ?? [] as $day) {
+                        $free = min($free, $day['free']);
+                    }
+                    if ($units > $free) {
+                        throw new \DomainException($free > 0
+                            ? "Only {$free} of {$item->name} can be lent until the return date; the rest are on the shelf for approved requests."
+                            : "{$item->name} is not available until the return date.");
+                    }
+                }
+
                 $walkIn = WalkInTransaction::create([
                     'reference' => $this->generateReference(),
                     'student_id' => $request->input('studentUserId'),
@@ -167,10 +207,22 @@ class WalkInTransactionController extends Controller
                     ]);
                 }
 
+                foreach ($wanted as $itemId => $units) {
+                    StockLedger::apply($items[$itemId], -$units, 'walk_in_out', [
+                        'reason' => 'Walk-in borrowing for ' . $walkIn->student_name,
+                        'sourceType' => 'walk_in',
+                        'sourceId' => $walkIn->id,
+                        'sourceLabel' => $walkIn->reference,
+                        'user' => $user,
+                    ]);
+                }
+
                 return $walkIn->load(['items.inventoryItem', 'creator']);
             });
 
             return response()->json($this->transform($transaction), 201);
+        } catch (\DomainException $e) {
+            return response()->json(['error' => $e->getMessage()], 409);
         } catch (\Exception $e) {
             Log::error('Failed to create walk-in transaction: ' . $e->getMessage());
             return response()->json(['error' => 'Failed to record walk-in transaction'], 500);
@@ -213,12 +265,28 @@ class WalkInTransactionController extends Controller
         }
 
         try {
-            DB::transaction(function () use ($request, $walkIn) {
-                $inspections = collect($request->input('items', []));
+            DB::transaction(function () use ($request, $walkIn, $user) {
+                // Re-read under a lock: a second, simultaneous return must not
+                // restock the same units again.
+                $locked = WalkInTransaction::where('id', $walkIn->id)->lockForUpdate()->first();
+                if (!$locked || $locked->status !== 'borrowed') {
+                    throw new \DomainException('This transaction has already been closed');
+                }
+
+                $inspections = collect($request->input('items', []))->values()->all();
                 $hasIssue = false;
 
                 foreach ($walkIn->items as $item) {
-                    $match = $inspections->first(fn($i) => (string) ($i['itemId'] ?? '') === (string) ($item->item_id ?? ''));
+                    // Each inspection answers one line, so two lines of the
+                    // same item are each counted.
+                    $match = null;
+                    foreach ($inspections as $k => $i) {
+                        if ((string) ($i['itemId'] ?? '') === (string) ($item->item_id ?? '')) {
+                            $match = $i;
+                            unset($inspections[$k]);
+                            break;
+                        }
+                    }
                     $status = $match['inspectionStatus'] ?? 'good';
                     $item->inspection_status = $status;
                     if ($match && $this->hasInspectionDetailColumns()) {
@@ -230,6 +298,22 @@ class WalkInTransactionController extends Controller
                     $item->save();
                     if ($status !== 'good') {
                         $hasIssue = true;
+                    }
+
+                    // Usable units go back on the shelf: all of them, less the
+                    // damaged or missing ones, plus any extra handed in.
+                    if ($item->item_id) {
+                        $affected = $status === 'good' ? 0 : min((int) $item->quantity, (int) ($match['replacementQuantity'] ?? $item->quantity));
+                        $back = (int) $item->quantity - $affected + (int) ($match['additionalReturned'] ?? 0);
+                        if ($back > 0 && InventoryItem::withTrashed()->whereKey($item->item_id)->exists()) {
+                            StockLedger::move((int) $item->item_id, $back, 'walk_in_return', [
+                                'reason' => 'Walk-in return ' . $walkIn->reference . ': ' . $walkIn->student_name,
+                                'sourceType' => 'walk_in',
+                                'sourceId' => $walkIn->id,
+                                'sourceLabel' => $walkIn->reference,
+                                'user' => $user,
+                            ]);
+                        }
                     }
                 }
 
@@ -244,6 +328,8 @@ class WalkInTransactionController extends Controller
             });
 
             return response()->json($this->transform($walkIn->fresh(['items.inventoryItem', 'creator'])));
+        } catch (\DomainException $e) {
+            return response()->json(['error' => $e->getMessage()], 409);
         } catch (\Exception $e) {
             Log::error('Failed to process walk-in return: ' . $e->getMessage());
             return response()->json(['error' => 'Failed to process return'], 500);
