@@ -53,7 +53,7 @@ class AvailabilityService
             return [];
         }
 
-        return BorrowRequestItem::query()
+        $committed = BorrowRequestItem::query()
             ->whereIn('item_id', $itemIds)
             ->when($exceptRequestId, fn ($q) => $q->where('borrow_request_id', '!=', $exceptRequestId))
             ->whereHas('borrowRequest', function ($q) use ($date) {
@@ -65,6 +65,46 @@ class AvailabilityService
             ->pluck('total', 'item_id')
             ->map(fn ($v) => (int) $v)
             ->toArray();
+
+        // A walk-in holds its units every day until its return date.
+        return self::merge($committed, self::walkInsOut($itemIds, fn ($q) => $q->whereDate('return_date', '>=', $date)));
+    }
+
+    /**
+     * Units out on walk-ins (lent over the counter), per item.
+     *
+     * @param  int[]  $itemIds
+     * @param  \Closure|null  $filter  extra condition on the walk-in
+     * @return array<int,int>
+     */
+    public static function walkInsOut(array $itemIds, ?\Closure $filter = null): array
+    {
+        if (empty($itemIds)) {
+            return [];
+        }
+
+        return \App\Models\WalkInTransactionItem::query()
+            ->whereIn('item_id', $itemIds)
+            ->whereIn('walk_in_transaction_id', function ($q) use ($filter) {
+                $q->select('id')->from('walk_in_transactions')->where('status', 'borrowed');
+                if ($filter) {
+                    $filter($q);
+                }
+            })
+            ->selectRaw('item_id, SUM(quantity) as total')
+            ->groupBy('item_id')
+            ->pluck('total', 'item_id')
+            ->map(fn ($v) => (int) $v)
+            ->toArray();
+    }
+
+    /** @param array<int,int> $a @param array<int,int> $b */
+    private static function merge(array $a, array $b): array
+    {
+        foreach ($b as $id => $units) {
+            $a[$id] = ($a[$id] ?? 0) + $units;
+        }
+        return $a;
     }
 
     /**
@@ -82,7 +122,7 @@ class AvailabilityService
             return [];
         }
 
-        return BorrowRequestItem::query()
+        $late = BorrowRequestItem::query()
             ->whereIn('item_id', $itemIds)
             ->whereHas('borrowRequest', function ($q) {
                 $q->whereIn('status', self::OUT_STATUSES)
@@ -93,6 +133,9 @@ class AvailabilityService
             ->pluck('total', 'item_id')
             ->map(fn ($v) => (int) $v)
             ->toArray();
+
+        // Walk-ins past their return date may not be back in time either.
+        return self::merge($late, self::walkInsOut($itemIds, fn ($q) => $q->whereDate('return_date', '<', Carbon::today())));
     }
 
     /**
@@ -108,7 +151,7 @@ class AvailabilityService
             return [];
         }
 
-        return BorrowRequestItem::query()
+        $out = BorrowRequestItem::query()
             ->whereIn('item_id', $itemIds)
             ->whereHas('borrowRequest', fn ($q) => $q->whereIn('status', self::OUT_STATUSES))
             ->selectRaw('item_id, SUM(quantity) as total')
@@ -116,6 +159,8 @@ class AvailabilityService
             ->pluck('total', 'item_id')
             ->map(fn ($v) => (int) $v)
             ->toArray();
+
+        return self::merge($out, self::walkInsOut($itemIds));
     }
 
     /**

@@ -399,6 +399,38 @@ HTML;
     }
 
     /**
+     * Two-step sign-in code ("Require 2FA" on the Security page).
+     */
+    public static function sendSignInCodeEmail(string $email, string $firstName, string $code, int $minutes): bool
+    {
+        try {
+            $safeName = htmlspecialchars($firstName, ENT_QUOTES, 'UTF-8');
+            $content = <<<HTML
+<div class="content">
+    <h2>Your sign-in code</h2>
+    <p>Hi <strong>{$safeName}</strong>,</p>
+    <p>Enter this code to finish signing in to CHTM Cooks:</p>
+    <div class="token-box" style="font-size: 28px; letter-spacing: 8px; text-align: center; font-weight: bold;">{$code}</div>
+    <div class="warning">
+        <p><strong>⏰ This code expires in {$minutes} minutes.</strong> Never share it with anyone; CHTM Cooks staff will never ask for it.</p>
+    </div>
+    <p>If you did not just try to sign in, someone may know your password. Change it as soon as you can.</p>
+    <p>Best regards,<br>The CHTM Cooks Team</p>
+</div>
+HTML;
+            $html = self::emailTemplate($content);
+            Mail::html($html, function ($message) use ($email, $code) {
+                $message->to($email)->subject("{$code} is your CHTM Cooks sign-in code");
+            });
+            Log::info("Sign-in code email sent to: {$email}");
+            return true;
+        } catch (\Exception $e) {
+            Log::error("Failed to send sign-in code email to {$email}: " . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
      * Send Borrow Request Lifecycle Email updates.
      */
     public static function sendBorrowRequestLifecycleEmail(array $payload): bool

@@ -84,7 +84,9 @@ class UserController extends Controller
                 'limit' => $limit,
                 'total' => $total,
                 'totalPages' => $totalPages
-            ]
+            ],
+            // Everyone, by role (not just this page), for the dashboard.
+            'roleCounts' => User::query()->selectRaw('role, COUNT(*) as n')->groupBy('role')->pluck('n', 'role')->map(fn ($n) => (int) $n),
         ]);
     }
 

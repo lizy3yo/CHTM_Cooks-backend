@@ -29,6 +29,14 @@ class InventoryItem extends Model
         'is_required',
         'max_quantity_per_request',
         'archived',
+        'reorder_level',
+        'location',
+        'unit',
+        'item_code',
+        'acquired_at',
+        'supplier',
+        'under_repair',
+        'disposed',
         'created_by',
         'updated_by'
     ];
@@ -41,7 +49,11 @@ class InventoryItem extends Model
         'unit_price' => 'decimal:2',
         'is_required' => 'boolean',
         'max_quantity_per_request' => 'integer',
-        'archived' => 'boolean'
+        'archived' => 'boolean',
+        'reorder_level' => 'integer',
+        'under_repair' => 'integer',
+        'disposed' => 'integer',
+        'low_stock_alerted_at' => 'datetime',
     ];
 
     public function categoryRelationship(): BelongsTo

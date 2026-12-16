@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\StockLedger;
 use Illuminate\Http\Request;
 use App\Models\Donation;
 use App\Models\DonationDeed;
@@ -83,6 +84,10 @@ class DonationAndObligationController extends Controller
 
     public function getDonations(Request $request)
     {
+        // Donor names and values are for staff only.
+        if (auth()->user()?->role === 'student') {
+            return response()->json(['error' => 'Forbidden'], 403);
+        }
         $query = Donation::query()->with(['item', 'creator', 'deed']);
 
         if ($request->filled('search')) {
@@ -120,6 +125,9 @@ class DonationAndObligationController extends Controller
 
     public function getDonationById($id)
     {
+        if (auth()->user()?->role === 'student') {
+            return response()->json(['error' => 'Forbidden'], 403);
+        }
         $donation = Donation::find($id);
         if (!$donation) {
             return response()->json(['error' => 'Donation record not found'], 404);
@@ -194,12 +202,23 @@ class DonationAndObligationController extends Controller
             if ($invItem->category_id) {
                 InventoryCategory::where('id', $invItem->category_id)->increment('item_count');
             }
+            StockLedger::opening($invItem, 'donation', [
+                'reason' => 'Donated by ' . $request->donorName,
+                'sourceType' => 'donation',
+                'sourceLabel' => $receiptNumber,
+            ]);
 
             $inventoryItemId = $invItem->id;
         } else {
             // Add quantity to existing inventory item
             $invItem = InventoryItem::find($request->inventoryItemId);
-            $invItem->increment('donations', $request->quantity);
+            StockLedger::move($invItem->id, (int) $request->quantity, 'donation', [
+                'bucket' => 'donations',
+                'reason' => 'Donated by ' . $request->donorName,
+                'sourceType' => 'donation',
+                'sourceLabel' => $receiptNumber,
+            ]);
+            $invItem->refresh();
             if (!InventoryVariance::available()) {
                 $invItem->eom_count += $request->quantity;
                 $invItem->save();
@@ -259,7 +278,14 @@ class DonationAndObligationController extends Controller
         if ($donation->inventory_item_id) {
             $invItem = InventoryItem::find($donation->inventory_item_id);
             if ($invItem) {
-                $invItem->increment('donations', $qtyToAdd);
+                StockLedger::move($invItem->id, (int) $qtyToAdd, 'donation', [
+                    'bucket' => 'donations',
+                    'reason' => 'More units donated by ' . $donation->donor_name,
+                    'sourceType' => 'donation',
+                    'sourceId' => $donation->id,
+                    'sourceLabel' => $donation->receipt_number,
+                ]);
+                $invItem->refresh();
                 if (!InventoryVariance::available()) {
                     $invItem->eom_count += $qtyToAdd;
                     $invItem->save();
@@ -312,7 +338,14 @@ class DonationAndObligationController extends Controller
             if ($donation->inventory_item_id) {
                 $invItem = InventoryItem::find($donation->inventory_item_id);
                 if ($invItem) {
-                    $invItem->increment('donations', $diff);
+                    StockLedger::move($invItem->id, (int) $diff, 'donation_edit', [
+                        'bucket' => 'donations',
+                        'reason' => "Donation corrected from {$oldQty} to {$request->quantity}",
+                        'sourceType' => 'donation',
+                        'sourceId' => $donation->id,
+                        'sourceLabel' => $donation->receipt_number,
+                    ]);
+                    $invItem->refresh();
                     if (!InventoryVariance::available()) {
                         $invItem->eom_count += $diff;
                         $invItem->save();
@@ -338,8 +371,14 @@ class DonationAndObligationController extends Controller
         // Subtract quantity from inventory
         if ($donation->inventory_item_id) {
             $invItem = InventoryItem::find($donation->inventory_item_id);
-            if ($invItem) {
-                $invItem->decrement('donations', min($donation->quantity, $invItem->donations));
+            if ($invItem && min($donation->quantity, $invItem->donations) > 0) {
+                StockLedger::move($invItem->id, -min((int) $donation->quantity, (int) $invItem->donations), 'donation_removed', [
+                    'bucket' => 'donations',
+                    'reason' => 'Donation record deleted',
+                    'sourceType' => 'donation',
+                    'sourceId' => $donation->id,
+                    'sourceLabel' => $donation->receipt_number,
+                ]);
             }
         }
 
@@ -355,7 +394,7 @@ class DonationAndObligationController extends Controller
     }
 
     /** Roles that record and manage donations (admins view only). */
-    private const DONATION_MANAGERS = ['custodian', 'instructor', 'superadmin'];
+    private const DONATION_MANAGERS = ['custodian', 'instructor', 'superadmin', 'admin'];
 
     /** Recording, changing and deleting donations is for the managing roles. */
     private function denyUnlessManager()
@@ -508,7 +547,11 @@ class DonationAndObligationController extends Controller
                     ->first();
 
                 if ($item) {
-                    $item->increment('donations', $quantity);
+                    StockLedger::move($item->id, $quantity, 'donation', [
+                        'bucket' => 'donations',
+                        'reason' => 'Donation received',
+                        'sourceType' => 'donation',
+                    ]);
                     if ($baselineFollows) {
                         $item->increment('eom_count', $quantity);
                     }
@@ -533,6 +576,7 @@ class DonationAndObligationController extends Controller
                         'created_by' => $user->id,
                     ]);
                     $category->increment('item_count');
+                    StockLedger::opening($item, 'donation', ['reason' => 'Donation received (new item)', 'sourceType' => 'donation']);
                     $action = 'new_item';
                 }
 
@@ -688,7 +732,11 @@ class DonationAndObligationController extends Controller
                     ->first();
 
                 if ($item) {
-                    $item->increment('donations', $quantity);
+                    StockLedger::move($item->id, $quantity, 'donation', [
+                        'bucket' => 'donations',
+                        'reason' => 'Donation received',
+                        'sourceType' => 'donation',
+                    ]);
                     if ($baselineFollows) {
                         $item->increment('eom_count', $quantity);
                     }
@@ -711,6 +759,7 @@ class DonationAndObligationController extends Controller
                     if ($category) {
                         $category->increment('item_count');
                     }
+                    StockLedger::opening($item, 'donation', ['reason' => 'Donation received (new item)', 'sourceType' => 'donation']);
                     $action = 'new_item';
                     $newItems++;
                 }
@@ -840,9 +889,19 @@ class DonationAndObligationController extends Controller
 
     public function resolveObligation(Request $request, $id)
     {
+        // Receiving a replacement adds stock and can lift a student's
+        // borrowing hold, so only the lab's stock keepers may record it.
+        $actor = auth()->user();
+        if (!$actor || !in_array($actor->role, ['custodian', 'superadmin'], true)) {
+            return response()->json(['error' => 'Only the custodian can record a received replacement.'], 403);
+        }
+
         $ob = ReplacementObligation::find($id);
         if (!$ob) {
             return response()->json(['error' => 'Replacement obligation not found'], 404);
+        }
+        if ($ob->status !== 'pending') {
+            return response()->json(['error' => 'This replacement has already been received.', 'code' => 'WRONG_STAGE'], 409);
         }
 
         $validator = Validator::make($request->all(), [
@@ -857,6 +916,12 @@ class DonationAndObligationController extends Controller
         }
 
         $user = auth()->user();
+        DB::beginTransaction();
+        $ob = ReplacementObligation::lockForUpdate()->find($id);
+        if ($ob->status !== 'pending') {
+            DB::rollBack();
+            return response()->json(['error' => 'This replacement has already been received.', 'code' => 'WRONG_STAGE'], 409);
+        }
         $remaining = max(0, $ob->amount - $ob->amount_paid);
         $amountPaidInput = $request->integer('amountPaid', $remaining);
 
@@ -883,11 +948,19 @@ class DonationAndObligationController extends Controller
 
         // Increment stock in inventory since item is replaced/returned
         if ($ob->item_id) {
-            $invItem = InventoryItem::find($ob->item_id);
-            if ($invItem) {
-                $invItem->increment('quantity', $amountPaidInput);
+            if (InventoryItem::withTrashed()->whereKey($ob->item_id)->exists()) {
+                StockLedger::move((int) $ob->item_id, (int) $amountPaidInput, 'replacement_received', [
+                    'reason' => $surplus > 0
+                        ? "Replacement received ({$surplus} more than owed)"
+                        : 'Replacement received for a ' . ($ob->type === 'missing' ? 'missing' : 'damaged') . ' item',
+                    'sourceType' => 'replacement',
+                    'sourceId' => $ob->id,
+                    'sourceLabel' => $ob->borrow_request_id ? 'REQ-' . strtoupper(substr((string) $ob->borrow_request_id, -6)) : null,
+                ]);
             }
         }
+
+        DB::commit();
 
         // Reconcile borrow request status
         $this->reconcileRequest($ob->borrow_request_id);

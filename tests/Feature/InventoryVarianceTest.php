@@ -319,10 +319,10 @@ class InventoryVarianceTest extends TestCase
         $this->assertSame(602.0, (float) $donation['totalValue']);
         $this->assertSame('pending', $donation['deedStatus']);
 
-        // Admins view donations but do not manage them.
+        // Students cannot sign off a deed.
         $this->postJson("/api/donations/{$donation['id']}/deed", $this->encrypt([
             'fileUrl' => 'https://res.cloudinary.com/demo/image/upload/deed.jpg',
-        ]), $this->auth($this->user('admin')))->assertStatus(403);
+        ]), $this->auth($this->user('student')))->assertStatus(403);
 
         $signed = $this->postJson("/api/donations/{$donation['id']}/deed", $this->encrypt([
             'fileUrl' => 'https://res.cloudinary.com/demo/image/upload/deed.jpg',

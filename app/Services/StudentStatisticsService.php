@@ -147,7 +147,7 @@ class StudentStatisticsService
                 $returnedAt = Carbon::parse($returnTimestamp);
                 $dueDate = Carbon::parse($req->return_date);
                 if ($returnedAt->greaterThan($dueDate)) {
-                    $daysLate = ceil($returnedAt->diffInHours($dueDate) / 24);
+                    $daysLate = ceil($returnedAt->diffInHours($dueDate, true) / 24);
                     $breakdown['lateReturnPenalty'] += min($daysLate * 2, 15);
                     $hasIssue = true;
                 } else {
@@ -264,7 +264,7 @@ class StudentStatisticsService
                 $onTime++;
             } else {
                 $late++;
-                $daysLate = ceil($returnedAt->diffInHours($dueDate) / 24);
+                $daysLate = ceil($returnedAt->diffInHours($dueDate, true) / 24);
                 $totalLateDays += $daysLate;
                 if ($daysLate > $maxDaysLate) {
                     $maxDaysLate = $daysLate;

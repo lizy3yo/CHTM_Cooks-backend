@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\StockLedger;
 use Illuminate\Http\Request;
 use App\Models\InventoryCategory;
 use App\Models\InventoryItem;
@@ -22,6 +23,43 @@ use App\Services\StreamService;
 
 class InventoryController extends Controller
 {
+    /** Units out on walk-ins per item, read once per request. */
+    private ?array $walkInsOut = null;
+
+    /** Item detail fields: API name => column. */
+    private const DETAIL_FIELDS = [
+        'reorderLevel' => 'reorder_level',
+        'location' => 'location',
+        'unit' => 'unit',
+        'itemCode' => 'item_code',
+        'acquiredAt' => 'acquired_at',
+        'supplier' => 'supplier',
+    ];
+
+    private function detailRules(?int $itemId = null): array
+    {
+        return [
+            'reorderLevel' => 'nullable|integer|min:0|max:100000',
+            'location' => 'nullable|string|max:120',
+            'unit' => 'nullable|string|max:30',
+            'itemCode' => 'nullable|string|max:40|unique:inventory_items,item_code' . ($itemId ? ',' . $itemId : ''),
+            'acquiredAt' => 'nullable|date',
+            'supplier' => 'nullable|string|max:160',
+        ];
+    }
+
+    private function detailData(Request $request): array
+    {
+        $data = [];
+        foreach (self::DETAIL_FIELDS as $key => $column) {
+            if ($request->has($key)) {
+                $value = $request->input($key);
+                $data[$column] = ($value === '' ? null : (is_string($value) ? trim($value) : $value));
+            }
+        }
+        return $data;
+    }
+
     /**
      * Helper to log activities in audit trail
      */
@@ -61,7 +99,13 @@ class InventoryController extends Controller
                 $q->whereIn('status', ['borrowed', 'pending_return', 'pending_appeal']);
             })
             ->sum('quantity');
-            
+        // Walk-ins are on loan too (one query per request, not per item).
+        $this->walkInsOut ??= \App\Models\WalkInTransactionItem::whereNotNull('item_id')
+            ->whereIn('walk_in_transaction_id', \App\Models\WalkInTransaction::where('status', 'borrowed')->select('id'))
+            ->selectRaw('item_id, SUM(quantity) as total')->groupBy('item_id')
+            ->pluck('total', 'item_id')->map(fn ($v) => (int) $v)->toArray();
+        $released += $this->walkInsOut[(int) $item->id] ?? 0;
+
         $available = (int) (($item->quantity ?? 0) + ($item->donations ?? 0));
 
         return [
@@ -80,6 +124,16 @@ class InventoryController extends Controller
             'released' => $released,
             'available' => $available,
             'currentCount' => $available + $released, // Total stock = in storage + released
+            'underRepair' => (int) ($item->under_repair ?? 0),
+            'disposed' => (int) ($item->disposed ?? 0),
+            'reorderLevel' => $item->reorder_level !== null ? (int) $item->reorder_level : null,
+            // in | low | out (see StockLedger::level)
+            'stockStatus' => StockLedger::level($available, $available + $released, $item->reorder_level !== null ? (int) $item->reorder_level : null),
+            'location' => $item->location ?? null,
+            'unit' => $item->unit ?? null,
+            'itemCode' => $item->item_code ?? null,
+            'acquiredAt' => !empty($item->acquired_at) ? Carbon::parse($item->acquired_at)->toDateString() : null,
+            'supplier' => $item->supplier ?? null,
             'variance' => (int) ($available - ($item->eom_count ?? 0)),
             'description' => $item->description,
             'status' => $item->status,
@@ -174,6 +228,17 @@ class InventoryController extends Controller
 
         // ── Items query ──────────────────────────────────────────────────────
         $query = InventoryItem::query()->where('archived', false);
+
+        // Availability filter (was accepted but never applied).
+        if ($availability === 'available') {
+            $query->whereRaw('(COALESCE(quantity, 0) + COALESCE(donations, 0)) > 0');
+        } elseif ($availability === 'outofstock') {
+            $query->whereRaw('(COALESCE(quantity, 0) + COALESCE(donations, 0)) <= 0');
+        } elseif ($availability === 'maintenance') {
+            $query->where('under_repair', '>', 0);
+        } elseif ($availability === 'borrowed') {
+            $query->whereIn('id', \App\Models\BorrowRequestItem::whereHas('borrowRequest', fn ($q) => $q->whereIn('status', \App\Models\BorrowRequest::OUT_STATUSES))->select('item_id'));
+        }
 
         if ($search) {
             $searchVal = trim((string) $search);
@@ -486,7 +551,11 @@ class InventoryController extends Controller
         $previousQuantity = (int) $item->quantity;
 
         if ($request->filled('countedQuantity')) {
-            $item->quantity = (int) $request->countedQuantity;
+            StockLedger::setCount($item->id, (int) $request->countedQuantity, null, 'reconcile', [
+                'reason' => trim('Counted on the shelf. ' . (string) $request->input('notes', '')),
+                'user' => $user,
+            ]);
+            $item->refresh();
         }
 
         $item->stock_discrepancy = 0;
@@ -506,6 +575,131 @@ class InventoryController extends Controller
         );
 
         return response()->json($this->transformItem($item));
+    }
+
+    /**
+     * POST /api/inventory/items/{id}/adjust — change stock by an amount.
+     * Body: change (non-zero integer), reason, type (adjustment |
+     * confidential_out | confidential_return).
+     */
+    public function adjustStock(Request $request, $id)
+    {
+        $validator = Validator::make($request->all(), [
+            'change' => 'required|integer|not_in:0',
+            'reason' => 'required|string|min:3|max:500',
+            'type' => 'nullable|in:adjustment,confidential_out,confidential_return',
+            'reference' => 'nullable|string|max:64',
+        ], [
+            'reason.required' => 'Please give a reason for this count change.',
+            'change.not_in' => 'Enter how many units to add or remove.',
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['error' => $validator->errors()->first(), 'details' => $validator->errors()], 400);
+        }
+
+        $item = InventoryItem::find($id);
+        if (!$item) {
+            return response()->json(['error' => 'Item not found'], 404);
+        }
+
+        $change = (int) $request->change;
+        $onShelf = (int) $item->quantity + (int) $item->donations;
+        if ($change < 0 && -$change > $onShelf) {
+            return response()->json(['error' => "Only {$onShelf} " . ($onShelf === 1 ? 'unit is' : 'units are') . " on the shelf."], 422);
+        }
+
+        $type = $request->input('type', 'adjustment');
+        $result = StockLedger::move($item->id, $change, $type, [
+            'reason' => $request->reason,
+            'sourceType' => $type === 'adjustment' ? 'manual' : 'confidential',
+            'sourceId' => $request->input('reference'),
+            'sourceLabel' => $request->input('reference'),
+        ]);
+
+        return response()->json($this->transformItem($result['item']->fresh()));
+    }
+
+    /**
+     * POST /api/inventory/items/{id}/condition — send units for repair, bring
+     * them back, or write them off. Body: action, units, reason.
+     */
+    public function changeCondition(Request $request, $id)
+    {
+        $validator = Validator::make($request->all(), [
+            'action' => 'required|in:to_repair,from_repair,dispose_shelf,dispose_repair',
+            'units' => 'required|integer|min:1|max:100000',
+            'reason' => 'required|string|min:3|max:500',
+        ], [
+            'reason.required' => 'Please say why (for example: cracked handle, sent to the welder).',
+            'units.min' => 'Enter at least one unit.',
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['error' => $validator->errors()->first(), 'details' => $validator->errors()], 400);
+        }
+        if (!InventoryItem::whereKey($id)->exists()) {
+            return response()->json(['error' => 'Item not found'], 404);
+        }
+
+        try {
+            $result = StockLedger::condition((int) $id, $request->action, (int) $request->units, trim($request->reason), [
+                'sourceType' => 'condition',
+            ]);
+        } catch (\DomainException $e) {
+            return response()->json(['error' => $e->getMessage()], 422);
+        }
+
+        return response()->json($this->transformItem($result['item']->fresh()));
+    }
+
+    /**
+     * GET /api/inventory/items/{id}/movements — the item's stock card: every
+     * change to its count, newest first.
+     */
+    public function getItemMovements(Request $request, $id)
+    {
+        $limit = min(500, max(1, (int) $request->query('limit', 200)));
+        $rows = DB::table('stock_movements')->where('item_id', $id)
+            ->orderByDesc('created_at')->orderByDesc('id')->limit($limit)->get();
+
+        return response()->json([
+            'movements' => $rows->map(fn ($m) => StockLedger::transform($m))->values(),
+        ]);
+    }
+
+    /**
+     * GET /api/inventory/movements — all stock movements in a period.
+     * Query: from, to (dates), type, itemId, category, limit.
+     */
+    public function getMovements(Request $request)
+    {
+        $from = $request->filled('from') ? Carbon::parse($request->query('from'))->startOfDay() : Carbon::now()->startOfMonth();
+        $to = $request->filled('to') ? Carbon::parse($request->query('to'))->endOfDay() : Carbon::now()->endOfDay();
+        $limit = min(5000, max(1, (int) $request->query('limit', 2000)));
+
+        $query = DB::table('stock_movements as m')
+            ->leftJoin('inventory_items as i', 'i.id', '=', 'm.item_id')
+            ->whereBetween('m.created_at', [$from, $to])
+            ->select('m.*', 'i.category as item_category', 'i.picture as item_picture');
+        if ($request->filled('type')) {
+            $query->whereIn('m.type', explode(',', (string) $request->query('type')));
+        }
+        if ($request->filled('itemId')) {
+            $query->where('m.item_id', (int) $request->query('itemId'));
+        }
+        if ($request->filled('category')) {
+            $query->where('i.category', $request->query('category'));
+        }
+        $rows = $query->orderByDesc('m.created_at')->orderByDesc('m.id')->limit($limit)->get();
+
+        return response()->json([
+            'from' => $from->toDateString(),
+            'to' => $to->toDateString(),
+            'types' => StockLedger::TYPES,
+            'movements' => $rows->map(fn ($m) => StockLedger::transform($m) + [
+                'category' => $m->item_category,
+                'picture' => $m->item_picture,
+            ])->values(),
+        ]);
     }
 
     public function getItemById($id)
@@ -532,7 +726,7 @@ class InventoryController extends Controller
             'isrequired' => 'nullable|boolean',
             'maxQuantityPerRequest' => 'nullable|integer|min:1',
             'unitPrice' => 'nullable|numeric|min:0',
-        ]);
+        ] + $this->detailRules());
 
         if ($validator->fails()) {
             return response()->json(['error' => 'Validation failed', 'details' => $validator->errors()], 400);
@@ -559,7 +753,7 @@ class InventoryController extends Controller
             'max_quantity_per_request' => $request->maxQuantityPerRequest,
             'unit_price' => $request->unitPrice,
             'created_by' => $user->id,
-        ]);
+        ] + $this->detailData($request));
 
         // Increment category count
         if ($item->category_id) {
@@ -567,6 +761,7 @@ class InventoryController extends Controller
         }
 
         $this->logActivity('item_created', 'item', $item->id, $item->name);
+        StockLedger::opening($item, 'item_created', ['reason' => 'Starting count']);
 
         return response()->json($this->transformItem($item), 201);
     }
@@ -594,7 +789,7 @@ class InventoryController extends Controller
             'archived' => 'sometimes|boolean',
             'adjustmentType' => 'nullable|string|in:add,subtract',
             'adjustmentReason' => 'nullable|string',
-        ]);
+        ] + $this->detailRules((int) $id));
 
         if ($validator->fails()) {
             return response()->json(['error' => 'Validation failed', 'details' => $validator->errors()], 400);
@@ -615,19 +810,41 @@ class InventoryController extends Controller
         if ($request->has('specification')) $updateData['specification'] = $request->specification;
         if ($request->has('toolsOrEquipment')) $updateData['tools_or_equipment'] = $request->toolsOrEquipment ?? '';
         if ($request->has('picture')) $updateData['picture'] = $request->picture;
-        if ($request->has('quantity')) $updateData['quantity'] = $request->quantity;
-        if ($request->has('donations')) $updateData['donations'] = $request->donations;
+        // Counts change only through the stock ledger (below).
+        $newQuantity = $request->has('quantity') ? (int) $request->quantity : null;
+        $newDonations = $request->has('donations') && $request->donations !== null ? (int) $request->donations : null;
         if ($request->has('eomCount')) $updateData['eom_count'] = $request->eomCount;
         if ($request->has('isrequired')) $updateData['is_required'] = $request->isrequired;
         if ($request->has('maxQuantityPerRequest')) $updateData['max_quantity_per_request'] = $request->maxQuantityPerRequest;
         if ($request->has('unitPrice')) $updateData['unit_price'] = $request->unitPrice;
         if ($request->has('archived')) $updateData['archived'] = $request->archived;
+        $updateData += $this->detailData($request);
 
 
 
         $item->update($updateData);
         $item->updated_by = $user->id;
         $item->save();
+
+        // A count change with a reason is a deliberate adjustment; without one
+        // it is a plain edit (and shows as unexplained in the monthly check).
+        $countEdit = null;
+        if (($newQuantity !== null && $newQuantity !== (int) $oldData['quantity'])
+            || ($newDonations !== null && $newDonations !== (int) $oldData['donations'])) {
+            $reason = trim((string) $request->input('adjustmentReason', ''));
+            $countEdit = StockLedger::setCount($item->id, $newQuantity, $newDonations, $reason !== '' ? 'adjustment' : 'edit', [
+                'reason' => $reason ?: null,
+                'user' => $user,
+            ]);
+            $item->refresh();
+            if ($reason === '') {
+                foreach (['quantity' => $newQuantity, 'donations' => $newDonations] as $field => $value) {
+                    if ($value !== null && $value !== (int) $oldData[$field]) {
+                        $updateData[$field] = $value;
+                    }
+                }
+            }
+        }
 
         // Adjust category counts if needed
         if ($oldCategoryId != $newCategoryId) {
@@ -654,14 +871,11 @@ class InventoryController extends Controller
 
         $action = $request->boolean('archived') ? 'item_archived' : 'item_updated';
         $metadata = [];
-        if ($request->filled('adjustmentType') && $request->filled('adjustmentReason')) {
-            $metadata['adjustment'] = [
-                'type' => $request->adjustmentType,
-                'reason' => $request->adjustmentReason
-            ];
+        // Count adjustments are logged by the stock ledger; this records the
+        // other field changes.
+        if ($changes || $action === 'item_archived' || !$countEdit) {
+            $this->logActivity($action, 'item', $item->id, $item->name, $changes, $metadata);
         }
-
-        $this->logActivity($action, 'item', $item->id, $item->name, $changes, $metadata);
 
         return response()->json($this->transformItem($item));
     }
@@ -807,6 +1021,7 @@ class InventoryController extends Controller
                 }
 
                 $this->logActivity('item_created', 'item', $item->id, $item->name, null, ['bulk' => true]);
+                StockLedger::opening($item, 'import', ['reason' => 'Imported starting count']);
                 $createdCount++;
             } catch (\Exception $e) {
                 $failedCount++;
@@ -1055,9 +1270,39 @@ class InventoryController extends Controller
             }
 
             $this->logActivity('category_restored', 'category', $restored->id, $restored->name);
+
+            // Bring back the items that were deleted together with the category.
+            $restoredItems = 0;
+            $children = DeletedInventoryItem::where('reason', 'like', 'Parent category deleted:%')->get()
+                ->filter(fn ($doc) => (int) ($doc->item_data['category_id'] ?? 0) === (int) $deletedDoc->original_id);
+            foreach ($children as $doc) {
+                $item = InventoryItem::withTrashed()->find($doc->original_id);
+                if ($item) {
+                    $item->restore();
+                } else {
+                    $data = $doc->item_data;
+                    unset($data['id'], $data['deleted_at']);
+                    $item = InventoryItem::create($data);
+                }
+                $item->category_id = $restored->id;
+                $item->category = $restored->name;
+                $item->save();
+                $this->logActivity('item_restored', 'item', $item->id, $item->name, null, ['reason' => 'Category restored']);
+                $doc->delete();
+                $restoredItems++;
+            }
+            $restored->item_count = InventoryItem::where('category_id', $restored->id)->count();
+            $restored->save();
+
             $deletedDoc->delete();
 
-            return response()->json(['success' => true, 'message' => 'Category restored successfully']);
+            return response()->json([
+                'success' => true,
+                'restoredItems' => $restoredItems,
+                'message' => $restoredItems
+                    ? "Category and its {$restoredItems} " . ($restoredItems === 1 ? 'item' : 'items') . ' restored'
+                    : 'Category restored successfully',
+            ]);
         }
     }
 
@@ -1329,8 +1574,44 @@ class InventoryController extends Controller
             ];
         });
 
+        // Walk-ins (lent over the counter) hold units too.
+        $walkIns = \App\Models\WalkInTransactionItem::whereNotNull('item_id')
+            ->whereIn('walk_in_transaction_id', \App\Models\WalkInTransaction::where('status', 'borrowed')->select('id'))
+            ->get();
+        $walkInHeaders = \App\Models\WalkInTransaction::whereIn('id', $walkIns->pluck('walk_in_transaction_id')->unique())->get()->keyBy('id');
+        $items = InventoryItem::withTrashed()->whereIn('id', $walkIns->pluck('item_id')->unique())->get()->keyBy('id');
+
+        foreach ($walkIns as $line) {
+            $w = $walkInHeaders[$line->walk_in_transaction_id] ?? null;
+            if (!$w) {
+                continue;
+            }
+            $item = $items[$line->item_id] ?? null;
+            $borrowers->push([
+                'borrow_request_id' => null,
+                'source' => 'walk_in',
+                'reference' => $w->reference,
+                'item_id' => $line->item_id,
+                'item_name' => $line->name ?? $item?->name ?? 'Unknown Item',
+                'item_specification' => $item?->specification ?? '',
+                'item_category' => $line->category ?? $item?->category ?? '',
+                'item_picture' => $item?->picture,
+                'quantity' => (int) $line->quantity,
+                'due_date' => $w->return_date ? Carbon::parse($w->return_date)->toIso8601String() : null,
+                'borrow_date' => $w->borrow_date ? Carbon::parse($w->borrow_date)->toIso8601String() : null,
+                'status' => 'walk_in',
+                'student' => [
+                    'id' => $w->student_id,
+                    'name' => $w->student_name,
+                    'email' => $w->email,
+                ],
+                'instructor' => null,
+                'class_code' => $w->class_code ? ['id' => null, 'code' => $w->class_code, 'name' => null] : null,
+            ]);
+        }
+
         return response()->json([
-            'borrowers' => $borrowers
+            'borrowers' => $borrowers->values()
         ]);
     }
 }
