@@ -10,17 +10,36 @@ use Illuminate\Http\Request;
  * Browsers reach this API through the frontend server (the BFF), so
  * $request->ip() is that server's address. The BFF overwrites X-Client-IP with
  * the browser's address on every proxied call (any value the browser sent is
- * discarded there), so it is used when it holds a valid IP.
+ * discarded there). It is honoured only when the request also carries the
+ * shared secret (X-BFF-Secret = BFF_SHARED_SECRET), so a caller reaching the
+ * API directly cannot choose its own address.
  */
 class ClientIp
 {
     public static function of(Request $request): ?string
     {
-        $forwarded = trim((string) $request->header('X-Client-IP', ''));
-        if ($forwarded !== '' && filter_var($forwarded, FILTER_VALIDATE_IP)) {
-            return $forwarded;
+        if (self::isFromBff($request)) {
+            $forwarded = trim((string) $request->header('X-Client-IP', ''));
+            if ($forwarded !== '' && filter_var($forwarded, FILTER_VALIDATE_IP)) {
+                return $forwarded;
+            }
         }
         return $request->ip();
+    }
+
+    /** True when BFF_SHARED_SECRET is set. */
+    public static function bffSecretConfigured(): bool
+    {
+        return (string) config('services.bff.shared_secret', '') !== '';
+    }
+
+    /** True when the request carries the configured BFF secret. */
+    public static function isFromBff(Request $request): bool
+    {
+        $secret = (string) config('services.bff.shared_secret', '');
+        if ($secret === '') return false;
+        $sent = $request->header('X-BFF-Secret');
+        return is_string($sent) && $sent !== '' && hash_equals($secret, $sent);
     }
 
     /** True when $ip is $rule (a single address) or inside it (IPv4 CIDR). */

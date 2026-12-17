@@ -178,7 +178,16 @@ class SupportTicketController extends Controller
         }
 
         $ticket = SupportTicket::with(['student', 'messages'])->find($request->ticketId);
-        
+        $user = auth()->user();
+
+        // Same rule as updateTicket: only the owner or the superadmin.
+        if (!$ticket) {
+            return response()->json(['error' => 'Ticket not found'], 404);
+        }
+        if (!$user || ($user->role !== 'superadmin' && (string) $ticket->student_id !== (string) $user->id)) {
+            return response()->json(['error' => 'Forbidden'], 403);
+        }
+
         // Ensure last message was not from superadmin
         $lastMsg = $ticket->messages->last();
         if (!$lastMsg || $lastMsg->sender === 'superadmin') {

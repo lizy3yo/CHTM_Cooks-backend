@@ -394,8 +394,8 @@ class DonationAndObligationController extends Controller
         return response()->json(['success' => true, 'message' => 'Donation deleted successfully']);
     }
 
-    /** Roles that record and manage donations (admins view only). */
-    private const DONATION_MANAGERS = ['custodian', 'instructor', 'superadmin', 'admin'];
+    /** Roles that record, change and delete donations; instructors only view them. */
+    private const DONATION_MANAGERS = ['custodian', 'superadmin', 'admin'];
 
     /** Recording, changing and deleting donations is for the managing roles. */
     private function denyUnlessManager()
@@ -1099,7 +1099,8 @@ class DonationAndObligationController extends Controller
             'amountPaid' => 'sometimes|required|integer|min:1',
             'resolutionNotes' => 'nullable|string|max:1000',
             'paymentReference' => 'nullable|string',
-            'photoUrl' => 'nullable|string|max:500',
+            // Uploaded through the inventory image upload (our Cloudinary account).
+            'photoUrl' => array_merge(\App\Services\StorageService::imageUrlRules(), ['max:500']),
         ]);
 
         if ($validator->fails()) {
@@ -1184,6 +1185,12 @@ class DonationAndObligationController extends Controller
 
     public function reconcile()
     {
+        // Resolving cases changes request statuses: custodian work.
+        $user = auth()->user();
+        if (!$user || !in_array($user->role, ['custodian', 'admin', 'superadmin'], true)) {
+            return response()->json(['error' => 'Forbidden'], 403);
+        }
+
         $reconciled = 0;
 
         // Request pages call this on every load, and there is almost never

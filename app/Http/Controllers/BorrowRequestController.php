@@ -433,16 +433,29 @@ class BorrowRequestController extends Controller
     // static analysis (Intelephense gives up type inference on large methods).
     public function create(Request $request)
     {
+        // Only students borrow through requests (staff use walk-ins).
+        $user = auth()->user();
+        if (!$user || $user->role !== 'student') {
+            return $this->forbidden();
+        }
+
         $invalid = $this->validateCreateInput($request);
         if ($invalid) {
             return $invalid;
         }
 
-        $user = auth()->user();
-
         $blocked = $this->borrowingBlockedResponse($user);
         if ($blocked) {
             return $blocked;
+        }
+
+        // A request goes to one of the student's own classes.
+        $enrolled = DB::table('class_code_student')
+            ->where('class_code_id', (int) $request->classCodeId)
+            ->where('user_id', $user->id)
+            ->exists();
+        if (!$enrolled) {
+            return response()->json(['error' => 'You can only request equipment for a class you are enrolled in.', 'code' => 'NOT_IN_CLASS'], 403);
         }
 
         // Get class instructors to route the request to

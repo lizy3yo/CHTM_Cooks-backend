@@ -7,8 +7,11 @@ use App\Services\UserSessions;
 use App\Services\TwoFactor;
 use Illuminate\Http\Request;
 use App\Models\User;
+use App\Helpers\ClientIp;
 use App\Helpers\JwtHelper;
+use App\Rules\StrongPassword;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Mail;
@@ -20,9 +23,46 @@ use App\Services\EmailService;
 class AuthController extends Controller
 {
     /**
-     * Helper to generate Access and Refresh tokens for a user
+     * Checked against the password when the account is unknown or disabled,
+     * so a rejection takes as long as a wrong password (cost 12, like
+     * BCRYPT_ROUNDS) and timing does not reveal which accounts exist.
      */
-    private function generateTokens(User $user, ?string $sessionId = null)
+    private const DUMMY_PASSWORD_HASH = '$2y$12$iKwI76flPIV2BKj/zbPv5uI2SPuaGAl43fxjmHIqOxSh8YCkscALi';
+
+    /** The one answer to forgot-password, whether or not the account exists. */
+    private const RESET_LINK_MESSAGE = 'If an account exists for that email, a password reset link has been sent. Check your inbox.';
+
+    /** The one answer to resend-verification, whether or not the account exists. */
+    private const VERIFICATION_LINK_MESSAGE = 'If that account still needs verifying, a new verification link has been sent. Check your inbox.';
+
+    /** Reset and verification tokens are emailed in full but stored hashed. */
+    private static function hashToken(string $token): string
+    {
+        return hash('sha256', $token);
+    }
+
+    /**
+     * Sends an email after the response has gone out, so how long the answer
+     * takes does not reveal whether the account exists. Failures are logged.
+     */
+    private static function sendAfterResponse(string $what, callable $send): void
+    {
+        app()->terminating(function () use ($what, $send) {
+            try {
+                if (!$send()) Log::warning("{$what} email could not be sent.");
+            } catch (\Throwable $e) {
+                Log::warning("{$what} email failed: " . $e->getMessage());
+            }
+        });
+    }
+
+    /**
+     * Helper to generate Access and Refresh tokens for a user.
+     *
+     * $refreshId: the id the refresh token carries (refresh-token rotation);
+     * a new one is issued for the session when not given.
+     */
+    private function generateTokens(User $user, ?string $sessionId = null, ?string $refreshId = null)
     {
         $payload = [
             'userId' => (string) $user->id,
@@ -41,7 +81,11 @@ class AuthController extends Controller
         }
 
         $accessToken = JwtHelper::sign($payload, env('JWT_SECRET'), $expiresIn);
-        $refreshToken = JwtHelper::sign($payload, env('REFRESH_SECRET'), '7d');
+        $refreshPayload = $payload;
+        if ($sessionId) {
+            $refreshPayload['jti'] = $refreshId ?? UserSessions::issueRefreshId($sessionId);
+        }
+        $refreshToken = JwtHelper::sign($refreshPayload, env('REFRESH_SECRET'), '7d');
 
         return [
             'accessToken' => $accessToken,
@@ -50,16 +94,17 @@ class AuthController extends Controller
     }
 
     /**
-     * Create a remember me token
+     * Create a remember me token. $expiresAt keeps the original end when a
+     * token is rotated, so "Keep me signed in" ends 30 days after sign-in.
      */
-    private function createRememberToken(User $user, Request $request)
+    private function createRememberToken(User $user, Request $request, ?Carbon $expiresAt = null)
     {
         $selector = Str::random(16);
         $validator = Str::random(32);
-        
+
         $plainToken = $selector . ':' . $validator;
         $tokenHash = Hash::make($validator);
-        $expiresAt = Carbon::now()->addDays(30);
+        $expiresAt = $expiresAt ?? Carbon::now()->addDays(UserSessions::REMEMBER_DAYS);
 
         // Store remember token
         DB::table('remember_tokens')->insert([
@@ -68,8 +113,8 @@ class AuthController extends Controller
             'selector' => $selector,
             'device_fingerprint' => md5($request->header('User-Agent', '')),
             'device_name' => $request->header('User-Agent', 'Unknown Device'),
-            'ip_address' => $request->ip(),
-            'last_used_ip' => $request->ip(),
+            'ip_address' => ClientIp::of($request),
+            'last_used_ip' => ClientIp::of($request),
             'expires_at' => $expiresAt,
             'last_used_at' => Carbon::now(),
             'created_at' => Carbon::now(),
@@ -99,26 +144,24 @@ class AuthController extends Controller
 
         $email = strtolower(trim($request->email));
 
-        // Too many rejected attempts on this account recently: refuse without
-        // checking the password, so it cannot be guessed by brute force.
-        if (SecurityAudit::isLockedOut($email)) {
+        // Too many rejected attempts on this account (from this address, or
+        // from everywhere) recently: refuse without checking the password, so
+        // it cannot be guessed by brute force.
+        if (SecurityAudit::isLockedOut($email, ClientIp::of($request))) {
             SecurityAudit::recordFailedLogin($email, 'too_many_attempts', $request);
             return response()->json([
-                'error' => 'Too many failed sign-in attempts. Try again in ' . SecurityAudit::LOCKOUT_MINUTES . ' minutes.',
+                'error' => 'Too many failed sign-in attempts. Please try again later.',
             ], 429);
         }
 
         $user = User::where('email', $email)->first();
 
-        // The same message for every rejection, so it does not reveal which
-        // accounts exist; the recorded reason is for the Security page only.
-        if (!$user) {
-            SecurityAudit::recordFailedLogin($email, 'user_not_found', $request);
-            return response()->json(['error' => 'Invalid credentials'], 401);
-        }
-
-        if (!$user->is_active) {
-            SecurityAudit::recordFailedLogin($email, 'account_disabled', $request);
+        // The same message (and about the same time, by checking a dummy hash)
+        // for every rejection, so it does not reveal which accounts exist; the
+        // recorded reason is for the Security page only.
+        if (!$user || !$user->is_active) {
+            Hash::check((string) $request->password, self::DUMMY_PASSWORD_HASH);
+            SecurityAudit::recordFailedLogin($email, $user ? 'account_disabled' : 'user_not_found', $request);
             return response()->json(['error' => 'Invalid credentials'], 401);
         }
 
@@ -281,7 +324,7 @@ class AuthController extends Controller
             'last_name' => $request->lastName,
             'is_active' => true,
             'email_verified' => $emailVerified,
-            'email_verification_token' => $emailVerificationToken,
+            'email_verification_token' => $emailVerificationToken ? self::hashToken($emailVerificationToken) : null,
             'email_verification_expires' => $emailVerificationExpires,
             'year_level' => $request->yearLevel,
             'block' => $request->block,
@@ -388,22 +431,45 @@ class AuthController extends Controller
     /**
      * Refresh JWT Token
      */
+    /**
+     * The refresh tokens a request may carry, most explicit first: the
+     * X-Refresh-Token header, the JSON body's refreshToken, the refresh_token
+     * cookie (forwarded by the BFF) and, last, the bearer token.
+     *
+     * @return list<string>
+     */
+    private function refreshTokenCandidates(Request $request): array
+    {
+        return array_values(array_unique(array_filter([
+            $request->header('X-Refresh-Token'),
+            $request->input('refreshToken'),
+            $request->cookie('refresh_token'),
+            $request->bearerToken(),
+        ], fn ($t) => is_string($t) && $t !== '')));
+    }
+
+    /** The payload of the first candidate that is a valid refresh token. */
+    private function verifiedRefreshPayload(Request $request): ?array
+    {
+        foreach ($this->refreshTokenCandidates($request) as $token) {
+            if ($payload = JwtHelper::verify($token, (string) env('REFRESH_SECRET'))) {
+                return $payload;
+            }
+        }
+        return null;
+    }
+
     public function refresh(Request $request)
     {
-        // Refresh token is forwarded in Authorization header (as SvelteKit proxy does) or in request body
-        $token = $request->bearerToken();
-        if (!$token) {
-            $token = $request->input('refreshToken');
-        }
-
-        if (!$token) {
+        // The BFF sends the access token as the bearer; the refresh token
+        // comes from X-Refresh-Token, the body or the refresh_token cookie.
+        if (!$this->refreshTokenCandidates($request)) {
             return response()->json(['error' => 'Refresh token missing'], 400);
         }
 
-        $secret = env('REFRESH_SECRET');
-        $payload = JwtHelper::verify($token, $secret);
+        $payload = $this->verifiedRefreshPayload($request);
 
-        if (!$payload) {
+        if (!$payload || !isset($payload['userId'])) {
             return response()->json(['error' => 'Invalid or expired refresh token'], 401);
         }
 
@@ -417,9 +483,20 @@ class AuthController extends Controller
             return response()->json(['error' => UserSessions::message($code), 'code' => $code], 401);
         }
 
-        // Generate new access and refresh tokens (same session; tokens from
-        // before sessions were recorded get one now)
-        $tokens = $this->generateTokens($user, $payload['sid'] ?? UserSessions::start($user, $request, false));
+        if (!empty($payload['sid'])) {
+            // Each refresh token works once: an already-used one ends the session.
+            $refreshId = UserSessions::rotateRefreshId($payload);
+            if ($refreshId === null) {
+                return response()->json([
+                    'error' => UserSessions::message(UserSessions::ENDED),
+                    'code' => UserSessions::ENDED,
+                ], 401);
+            }
+            $tokens = $this->generateTokens($user, (string) $payload['sid'], $refreshId);
+        } else {
+            // Tokens from before sessions were recorded get one now.
+            $tokens = $this->generateTokens($user, UserSessions::start($user, $request, false));
+        }
 
         return response()->json([
             'success' => true,
@@ -476,13 +553,15 @@ class AuthController extends Controller
             return response()->json(['error' => 'Account inactive or user not found'], 401);
         }
 
-        // Rotate token: delete old one, create new one
+        // Rotate token: delete old one, create new one. It keeps the old
+        // end date, so "Keep me signed in" lasts 30 days from the sign-in.
         DB::table('remember_tokens')->where('id', $tokenDoc->id)->delete();
-        $newRememberToken = $this->createRememberToken($user, $request);
+        $expiresAt = Carbon::parse($tokenDoc->expires_at);
+        $newRememberToken = $this->createRememberToken($user, $request, $expiresAt);
         SecurityAudit::recordAuth('login', $user, $request);
 
-        // Generate JWT tokens ("Keep me signed in" session)
-        $tokens = $this->generateTokens($user, UserSessions::start($user, $request, true));
+        // Generate JWT tokens ("Keep me signed in" session, same end date)
+        $tokens = $this->generateTokens($user, UserSessions::start($user, $request, true, $expiresAt));
 
         $userResponse = [
             'id' => (string) $user->id,
@@ -511,7 +590,7 @@ class AuthController extends Controller
             return response()->json(['error' => 'Verification token missing'], 400);
         }
 
-        $user = User::where('email_verification_token', $token)
+        $user = User::where('email_verification_token', self::hashToken((string) $token))
             ->where('email_verification_expires', '>', Carbon::now())
             ->first();
 
@@ -540,32 +619,19 @@ class AuthController extends Controller
         $request->validate(['email' => 'required|email']);
         $email = strtolower(trim($request->email));
 
+        // The same answer whether or not the account exists or is verified.
         $user = User::where('email', $email)->first();
-        if (!$user) {
-            return response()->json(['error' => 'User not found'], 404);
+        if ($user && !$user->email_verified) {
+            $token = Str::random(40);
+            $user->email_verification_token = self::hashToken($token);
+            $user->email_verification_expires = Carbon::now()->addHours(24);
+            $user->save();
+
+            $firstName = (string) $user->first_name;
+            self::sendAfterResponse('Verification', fn () => EmailService::sendVerificationEmail($email, $firstName, $token));
         }
 
-        if ($user->email_verified) {
-            return response()->json(['error' => 'Email is already verified'], 400);
-        }
-
-        $token = Str::random(40);
-        $user->email_verification_token = $token;
-        $user->email_verification_expires = Carbon::now()->addHours(24);
-        $user->save();
-
-        $sent = EmailService::sendVerificationEmail($email, $user->first_name, $token);
-        if (!$sent) {
-            if (config('app.env') === 'local') {
-                return response()->json([
-                    'message' => 'Verification email resent (Simulated in local logs)!',
-                    'debug_token' => $token
-                ]);
-            }
-            return response()->json(['error' => 'Failed to send email'], 500);
-        }
-
-        return response()->json(['message' => 'Verification email resent successfully! Check your inbox.']);
+        return response()->json(['success' => true, 'message' => self::VERIFICATION_LINK_MESSAGE]);
     }
 
     /**
@@ -576,28 +642,19 @@ class AuthController extends Controller
         $request->validate(['email' => 'required|email']);
         $email = strtolower(trim($request->email));
 
+        // The same answer whether or not the account exists.
         $user = User::where('email', $email)->first();
-        if (!$user) {
-            return response()->json(['error' => 'User not found'], 404);
+        if ($user) {
+            $token = Str::random(40);
+            $user->password_reset_token = self::hashToken($token);
+            $user->password_reset_expires = Carbon::now()->addHours(1);
+            $user->save();
+
+            $firstName = (string) $user->first_name;
+            self::sendAfterResponse('Password reset', fn () => EmailService::sendPasswordResetEmail($email, $firstName, $token));
         }
 
-        $token = Str::random(40);
-        $user->password_reset_token = $token;
-        $user->password_reset_expires = Carbon::now()->addHours(1);
-        $user->save();
-
-        $sent = EmailService::sendPasswordResetEmail($email, $user->first_name, $token);
-        if (!$sent) {
-            if (config('app.env') === 'local') {
-                return response()->json([
-                    'message' => 'Password reset email sent (Simulated in local logs)!',
-                    'debug_token' => $token
-                ]);
-            }
-            return response()->json(['error' => 'Failed to send email'], 500);
-        }
-
-        return response()->json(['message' => 'Password reset email sent! Check your inbox.']);
+        return response()->json(['success' => true, 'message' => self::RESET_LINK_MESSAGE]);
     }
 
     /**
@@ -606,15 +663,19 @@ class AuthController extends Controller
     public function resetPassword(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'token' => 'required',
-            'password' => 'required|min:8'
-        ]);
+            'token' => 'required|string|max:255',
+            // Same rule as changing the password from the profile.
+            'password' => ['required', 'string', StrongPassword::rule()],
+        ], [], ['password' => 'new password']);
 
         if ($validator->fails()) {
-            return response()->json(['error' => 'Validation failed', 'details' => $validator->errors()], 400);
+            return response()->json([
+                'error' => $validator->errors()->first(),
+                'details' => $validator->errors(),
+            ], 400);
         }
 
-        $user = User::where('password_reset_token', $request->token)
+        $user = User::where('password_reset_token', self::hashToken((string) $request->token))
             ->where('password_reset_expires', '>', Carbon::now())
             ->first();
 
@@ -625,11 +686,19 @@ class AuthController extends Controller
         $user->password = Hash::make($request->password);
         $user->password_reset_token = null;
         $user->password_reset_expires = null;
+        // The person has just chosen their own password.
+        $user->must_change_password = false;
         $user->save();
 
-        EmailService::sendPasswordResetSuccessEmail($user->email, $user->first_name);
+        // Whoever had the old password is signed out everywhere, including
+        // "Keep me signed in" devices.
+        UserSessions::revokeAll($user, 'password_reset');
 
-        return response()->json(['message' => 'Password has been reset successfully! You can now log in.']);
+        $email = $user->email;
+        $firstName = (string) $user->first_name;
+        self::sendAfterResponse('Password reset confirmation', fn () => EmailService::sendPasswordResetSuccessEmail($email, $firstName));
+
+        return response()->json(['success' => true, 'message' => 'Password has been reset successfully! You can now log in.']);
     }
 
     /**
@@ -637,21 +706,36 @@ class AuthController extends Controller
      */
     public function logout(Request $request)
     {
-        $user = Auth::user();
-        if ($user) {
-            SecurityAudit::recordAuth('logout', $user, $request);
+        // Not behind jwt.auth, so an expired access token can still sign out:
+        // the session comes from a valid access token, else from a valid
+        // refresh token (X-Refresh-Token, body refreshToken or the
+        // refresh_token cookie). Always answers 200 so the BFF clears cookies.
+        $payload = null;
+        if ($access = $request->bearerToken()) {
+            $payload = JwtHelper::verify($access, (string) env('JWT_SECRET'));
         }
-        if ($sid = $request->attributes->get('session_id')) {
-            UserSessions::revoke($sid, 'signed_out');
+        $payload = $payload ?: $this->verifiedRefreshPayload($request);
+
+        $user = $payload && isset($payload['userId']) ? User::find($payload['userId']) : null;
+        if ($user && !empty($payload['sid'])) {
+            UserSessions::revoke((string) $payload['sid'], 'signed_out');
         }
 
-        // Revoke the remember token from database if it's sent
-        $rememberTokenStr = $request->cookie('remember_me');
-        if ($rememberTokenStr) {
+        // Revoke the remember token from database if it's sent (and genuine)
+        $rememberTokenStr = $request->cookie('remember_me') ?: $request->header('X-Remember-Me');
+        if (is_string($rememberTokenStr) && $rememberTokenStr !== '') {
             $parts = explode(':', $rememberTokenStr);
             if (count($parts) === 2) {
-                DB::table('remember_tokens')->where('selector', $parts[0])->delete();
+                $row = DB::table('remember_tokens')->where('selector', $parts[0])->first();
+                if ($row && Hash::check($parts[1], $row->token_hash)) {
+                    DB::table('remember_tokens')->where('id', $row->id)->delete();
+                    $user = $user ?: User::find($row->user_id);
+                }
             }
+        }
+
+        if ($user) {
+            SecurityAudit::recordAuth('logout', $user, $request);
         }
 
         // Revoke remember tokens for user if requested

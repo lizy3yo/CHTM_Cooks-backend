@@ -70,4 +70,37 @@ class JwtAuthenticate
 
         return $next($request);
     }
+
+    /**
+     * The signed-in user on a route that guests may also use, or null.
+     *
+     * Applies the same checks as handle(): valid access token, active
+     * account, live session (not ended, idle or Force-Logged-out) and a
+     * password already changed from its starting one. Anything else is a
+     * guest. Resolved once per request.
+     */
+    public static function optionalUser(Request $request): ?User
+    {
+        if ($request->attributes->has('optional_user')) {
+            return $request->attributes->get('optional_user') ?: null;
+        }
+
+        $user = null;
+        $token = $request->bearerToken();
+        if ($token) {
+            try {
+                $payload = JwtHelper::verify($token, (string) env('JWT_SECRET'));
+                $candidate = $payload && isset($payload['userId']) ? User::find($payload['userId']) : null;
+                if ($candidate && $candidate->is_active && !$candidate->must_change_password
+                    && UserSessions::check($payload, $candidate, $request, false) === null) {
+                    $user = $candidate;
+                }
+            } catch (\Throwable) {
+                $user = null;
+            }
+        }
+
+        $request->attributes->set('optional_user', $user ?? false);
+        return $user;
+    }
 }

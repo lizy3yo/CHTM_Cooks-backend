@@ -47,6 +47,7 @@ use Illuminate\Support\Facades\Hash;
 class RealDataSeeder extends Seeder
 {
     private const EMAIL_DOMAIN = '@gordoncollege.edu.ph';
+    /** Local/testing only; production requires STUDENT_DEFAULT_PASSWORD (see run()). */
     private const FALLBACK_PASSWORD = 'Password@123';
     private const BLOCK_SIZE = 40;
     private const CLASS_CAPACITY = 45;
@@ -77,6 +78,12 @@ class RealDataSeeder extends Seeder
 
     public function run(): void
     {
+        // Production students get no known fallback password.
+        if (app()->isProduction() && (string) env('STUDENT_DEFAULT_PASSWORD', '') === '') {
+            $this->command?->error('RealDataSeeder stopped: set STUDENT_DEFAULT_PASSWORD (the students\' starting password) before seeding in production.');
+            return;
+        }
+
         $instructor = User::where('role', 'instructor')->orderBy('id')->first();
         $admin      = User::whereIn('role', ['superadmin', 'admin'])->orderBy('id')->first();
 

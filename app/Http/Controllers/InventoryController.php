@@ -389,7 +389,7 @@ class InventoryController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
-            'picture' => 'nullable|string',
+            'picture' => StorageService::imageUrlRules(),
         ]);
 
         if ($validator->fails()) {
@@ -422,7 +422,8 @@ class InventoryController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => 'sometimes|required|string|max:255',
             'description' => 'nullable|string',
-            'picture' => 'nullable|string',
+            // An unchanged picture is kept as is; a new one must be one of our uploads.
+            'picture' => $request->input('picture') === $category->picture ? 'nullable|string' : StorageService::imageUrlRules(),
             'archived' => 'sometimes|boolean',
         ]);
 
@@ -769,7 +770,7 @@ class InventoryController extends Controller
             'categoryId' => 'nullable|integer',
             'specification' => 'nullable|string',
             'toolsOrEquipment' => 'nullable|string',
-            'picture' => 'nullable|string',
+            'picture' => StorageService::imageUrlRules(),
             'quantity' => 'required|integer|min:0',
             'donations' => 'nullable|integer|min:0',
             'eomCount' => 'nullable|integer|min:0',
@@ -838,7 +839,8 @@ class InventoryController extends Controller
             'specification' => 'nullable|string',
             'description' => 'nullable|string',
             'toolsOrEquipment' => 'sometimes|nullable|string',
-            'picture' => 'nullable|string',
+            // An unchanged picture is kept as is; a new one must be one of our uploads.
+            'picture' => $request->input('picture') === $item->picture ? 'nullable|string' : StorageService::imageUrlRules(),
             'quantity' => 'sometimes|required|integer|min:0',
             'donations' => 'nullable|integer|min:0',
             'eomCount' => 'nullable|integer|min:0',
@@ -1051,7 +1053,7 @@ class InventoryController extends Controller
             'items.*.categoryId' => 'nullable|integer',
             'items.*.specification' => 'nullable|string',
             'items.*.toolsOrEquipment' => 'nullable|string',
-            'items.*.picture' => 'nullable|string',
+            'items.*.picture' => StorageService::imageUrlRules(),
             'items.*.quantity' => 'required|integer|min:0',
         ]);
 
@@ -1570,7 +1572,11 @@ class InventoryController extends Controller
                 'picture'               => 'Picture',
             ];
             $headerTitles = array_map(fn($col) => $columnLabels[$col] ?? ucfirst(preg_replace('/(?<!^)[A-Z]/', ' $0', $col)), $columns);
-            fputcsv($file, $headerTitles);
+            // Spreadsheet apps run a cell starting with = + - @ (or tab/CR) as a formula; a leading quote keeps it text.
+            $safe = fn ($v) => is_string($v) && $v !== '' && !is_numeric($v) && in_array($v[0], ['=', '+', '-', '@', "\t", "\r"], true)
+                ? "'" . $v
+                : $v;
+            fputcsv($file, array_map($safe, $headerTitles));
 
             foreach ($items as $item) {
                 $row = [];
@@ -1592,7 +1598,7 @@ class InventoryController extends Controller
                         default: $row[] = '';
                     }
                 }
-                fputcsv($file, $row);
+                fputcsv($file, array_map($safe, $row));
             }
             fclose($file);
         };
@@ -1648,9 +1654,10 @@ class InventoryController extends Controller
             ];
         });
 
-        // Walk-ins (lent over the counter) hold units too.
+        // Walk-ins (lent over the counter) hold units too; instructors see only their classes' walk-ins.
         $walkIns = \App\Models\WalkInTransactionItem::whereNotNull('item_id')
-            ->whereIn('walk_in_transaction_id', \App\Models\WalkInTransaction::where('status', 'borrowed')->select('id'))
+            ->whereIn('walk_in_transaction_id', \App\Http\Controllers\WalkInTransactionController::scopeForViewer(
+                \App\Models\WalkInTransaction::where('status', 'borrowed'), $user)->select('id'))
             ->get();
         $walkInHeaders = \App\Models\WalkInTransaction::whereIn('id', $walkIns->pluck('walk_in_transaction_id')->unique())->get()->keyBy('id');
         $items = InventoryItem::withTrashed()->whereIn('id', $walkIns->pluck('item_id')->unique())->get()->keyBy('id');

@@ -22,6 +22,12 @@ class UserSessions
     /** Activity is written at most this often per session. */
     private const ACTIVITY_WRITE_SECONDS = 60;
 
+    /** "Keep me signed in" lasts this long from sign-in, however active. */
+    public const REMEMBER_DAYS = 30;
+
+    /** How long a just-replaced refresh token is still accepted. */
+    private const REFRESH_GRACE_SECONDS = 30;
+
     public const REVOKED = 'SESSION_REVOKED';
     public const IDLE = 'SESSION_IDLE_TIMEOUT';
     public const ENDED = 'SESSION_ENDED';
@@ -36,10 +42,17 @@ class UserSessions
         };
     }
 
-    public static function start(User $user, Request $request, bool $remember): string
+    /**
+     * @param \DateTimeInterface|null $expiresAt hard end of the session; a
+     *        "Keep me signed in" session defaults to REMEMBER_DAYS from now
+     */
+    public static function start(User $user, Request $request, bool $remember, ?\DateTimeInterface $expiresAt = null): string
     {
         $id = Str::random(40);
         $now = Carbon::now();
+        if ($remember && !$expiresAt) {
+            $expiresAt = $now->copy()->addDays(self::REMEMBER_DAYS);
+        }
         DB::table('user_sessions')->insert([
             'id' => $id,
             'user_id' => $user->id,
@@ -48,8 +61,67 @@ class UserSessions
             'user_agent' => ($ua = $request->userAgent()) ? mb_substr($ua, 0, 512) : null,
             'created_at' => $now,
             'last_activity_at' => $now,
+            'expires_at' => $expiresAt,
         ]);
         return $id;
+    }
+
+    /** A new refresh-token id for the session; any earlier one stops working. */
+    public static function issueRefreshId(string $sid): string
+    {
+        $jti = Str::random(40);
+        $current = DB::table('user_sessions')->where('id', $sid)->value('refresh_jti');
+        DB::table('user_sessions')->where('id', $sid)->update([
+            'refresh_jti' => $jti,
+            'previous_refresh_jti' => $current,
+            'refresh_rotated_at' => Carbon::now(),
+        ]);
+        return $jti;
+    }
+
+    /**
+     * Refresh-token rotation. Returns the id the next refresh token carries,
+     * or null when the presented token was already used — then it may have
+     * been stolen, so the session is ended.
+     *
+     * The token replaced within REFRESH_GRACE_SECONDS is still accepted (no
+     * new rotation), so two tabs refreshing at once do not sign out.
+     *
+     * @param array<string, mixed> $payload verified refresh-token payload with a sid
+     */
+    public static function rotateRefreshId(array $payload): ?string
+    {
+        $sid = (string) ($payload['sid'] ?? '');
+        $jti = isset($payload['jti']) ? (string) $payload['jti'] : '';
+        $session = DB::table('user_sessions')->where('id', $sid)->first();
+        if (!$session) return null;
+
+        $now = Carbon::now();
+        $current = $session->refresh_jti ?? null;
+        // No id stored yet: a session from before rotation existed.
+        if ($current === null || ($jti !== '' && hash_equals((string) $current, $jti))) {
+            $next = Str::random(40);
+            $query = DB::table('user_sessions')->where('id', $sid);
+            $current === null ? $query->whereNull('refresh_jti') : $query->where('refresh_jti', $current);
+            if ($query->update([
+                'refresh_jti' => $next,
+                'previous_refresh_jti' => $current,
+                'refresh_rotated_at' => $now,
+            ]) === 1) {
+                return $next;
+            }
+            // Another refresh rotated it first: fall through to the grace check.
+            $session = DB::table('user_sessions')->where('id', $sid)->first();
+        }
+
+        if ($session && $session->refresh_jti && $session->refresh_rotated_at
+            && hash_equals((string) ($session->previous_refresh_jti ?? ''), $jti)
+            && Carbon::parse($session->refresh_rotated_at)->gte($now->copy()->subSeconds(self::REFRESH_GRACE_SECONDS))) {
+            return (string) $session->refresh_jti;
+        }
+
+        self::revoke($sid, 'refresh_reuse');
+        return null;
     }
 
     public static function idleTimeoutMinutes(): int
@@ -85,6 +157,16 @@ class UserSessions
         }
 
         $now = Carbon::now();
+        // Absolute lifetime (older "Keep me signed in" rows: from sign-in).
+        $expiresAt = $session->expires_at ?? null;
+        if (!$expiresAt && $session->remember) {
+            $expiresAt = Carbon::parse($session->created_at)->addDays(self::REMEMBER_DAYS);
+        }
+        if ($expiresAt && Carbon::parse($expiresAt)->lte($now)) {
+            self::revoke($sid, 'expired');
+            return self::ENDED;
+        }
+
         $lastActivity = Carbon::parse($session->last_activity_at);
         if (!$session->remember && $lastActivity->lt($now->copy()->subMinutes(self::idleTimeoutMinutes()))) {
             self::revoke($sid, 'idle_timeout');

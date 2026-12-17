@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Helpers\ClientIp;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -31,6 +32,11 @@ class DecryptRequestAndEncryptResponse
         if (!$request->isMethodSafe()) {
             $contentType = $request->header('Content-Type') ?? '';
             if (str_starts_with(strtolower($contentType), 'multipart/')) {
+                // Not encrypted, so once a BFF secret is configured only the
+                // BFF (proving itself with that secret) may send one.
+                if (ClientIp::bffSecretConfigured() && !ClientIp::isFromBff($request)) {
+                    return response()->json(['error' => 'Unauthorized request'], 401);
+                }
                 return $next($request);
             }
 

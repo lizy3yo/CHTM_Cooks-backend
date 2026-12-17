@@ -227,6 +227,8 @@ class ReplacementCaseTest extends TestCase
     {
         $ob = $this->openCase();
         $before = (int) InventoryItem::find($this->itemId)->quantity;
+        // Photos must come from our own Cloudinary account.
+        config(['services.cloudinary.cloud_name' => 'demo']);
 
         // Instructors follow up but do not take pieces in.
         $this->send('PATCH', "/api/replacement-obligations/{$ob->id}", ['resolutionType' => 'replacement', 'amountPaid' => 1], $this->instructor)->assertStatus(403);

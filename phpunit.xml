@@ -32,5 +32,10 @@
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>
+        <!-- Test-only JWT secrets: at least 32 bytes and different (JwtHelper refuses otherwise). -->
+        <env name="JWT_SECRET" value="phpunit-access-token-secret-0123456789abcdef"/>
+        <env name="REFRESH_SECRET" value="phpunit-refresh-token-secret-0123456789abcdef"/>
+        <!-- No BFF secret by default; tests that need one set services.bff.shared_secret. -->
+        <env name="BFF_SHARED_SECRET" value=""/>
     </php>
 </phpunit>

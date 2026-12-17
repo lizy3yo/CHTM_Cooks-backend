@@ -73,6 +73,21 @@ class WalkInTransactionController extends Controller
         return $has ??= \Illuminate\Support\Facades\Schema::hasColumn('walk_in_transaction_items', 'inspection_notes');
     }
 
+    /**
+     * Instructors see only walk-ins tagged with a class they teach (walk-ins
+     * store the class's code) and the ones they recorded themselves.
+     */
+    public static function scopeForViewer($query, $user)
+    {
+        if ($user && $user->role === 'instructor') {
+            $codes = DB::table('class_codes')
+                ->whereIn('id', DB::table('class_code_instructor')->where('user_id', $user->id)->select('class_code_id'))
+                ->pluck('code')->filter()->values()->all();
+            $query->where(fn ($q) => $q->where('created_by', $user->id)->orWhereIn('class_code', $codes));
+        }
+        return $query;
+    }
+
     private function generateReference(): string
     {
         do {
@@ -91,7 +106,7 @@ class WalkInTransactionController extends Controller
             return response()->json(['error' => 'Forbidden'], 403);
         }
 
-        $query = WalkInTransaction::with(['items.inventoryItem', 'creator', 'student'])->orderBy('created_at', 'desc');
+        $query = self::scopeForViewer(WalkInTransaction::with(['items.inventoryItem', 'creator', 'student'])->orderBy('created_at', 'desc'), $user);
 
         if ($request->filled('status') && in_array($request->status, ['borrowed', 'returned', 'missing'])) {
             $query->where('status', $request->status);
@@ -242,7 +257,7 @@ class WalkInTransactionController extends Controller
             return response()->json(['error' => 'Forbidden'], 403);
         }
 
-        $walkIn = WalkInTransaction::with(['items.inventoryItem', 'creator', 'student'])->where('reference', $reference)->first();
+        $walkIn = self::scopeForViewer(WalkInTransaction::with(['items.inventoryItem', 'creator', 'student']), $user)->where('reference', $reference)->first();
         if (!$walkIn) {
             return response()->json(['error' => 'Walk-in transaction not found'], 404);
         }

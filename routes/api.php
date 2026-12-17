@@ -24,21 +24,24 @@ use App\Http\Controllers\SecurityAuditController;
 use App\Http\Controllers\RoleDashboardController;
 
 Route::prefix('auth')->group(function () {
-    Route::post('/login', [AuthController::class, 'login']);
-    Route::post('/2fa/verify', [AuthController::class, 'verifyTwoFactor']);
-    Route::post('/2fa/resend', [AuthController::class, 'resendTwoFactor']);
+    // Rate limits: see AppServiceProvider::defineRateLimiters().
+    Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:login');
+    Route::post('/2fa/verify', [AuthController::class, 'verifyTwoFactor'])->middleware('throttle:two-factor');
+    Route::post('/2fa/resend', [AuthController::class, 'resendTwoFactor'])->middleware('throttle:two-factor');
     // Public self-registration is disabled: accounts are created by staff or the roster import.
     Route::post('/refresh', [AuthController::class, 'refresh']);
     Route::post('/auto-login', [AuthController::class, 'autoLogin']);
     Route::get('/verify-email', [AuthController::class, 'verifyEmail']);
-    Route::post('/resend-verification', [AuthController::class, 'resendVerification']);
-    Route::post('/forgot-password', [AuthController::class, 'forgotPassword']);
-    Route::post('/reset-password', [AuthController::class, 'resetPassword']);
+    Route::post('/resend-verification', [AuthController::class, 'resendVerification'])->middleware('throttle:auth-email');
+    Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:auth-email');
+    Route::post('/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:password-reset');
+    // Outside jwt.auth so an expired access token can still sign out: the
+    // session is found from the refresh or remember-me token instead.
+    Route::match(['post', 'delete'], '/logout', [AuthController::class, 'logout']);
 
     // Protected auth/profile routes
     Route::middleware('jwt.auth')->group(function () {
         Route::get('/me', [AuthController::class, 'me']);
-        Route::post('/logout', [AuthController::class, 'logout']);
 
         // Guided-tour completion, stored per account so it follows the user
         // across devices and applies to newly created / imported users.
@@ -171,7 +174,7 @@ Route::middleware('jwt.auth')->group(function () {
 // AI Chat (ARIA) — accessible to authenticated users and guests alike.
 // Authentication is optional: the controller enriches the prompt with user
 // context when a valid JWT is present, and falls back to guest mode otherwise.
-Route::post('/ai-chat', [AiChatController::class, 'chat']);
+Route::post('/ai-chat', [AiChatController::class, 'chat'])->middleware('throttle:ai-chat');
 
 // Superadmin Security and Audit pages.
 // ── People and classes ──────────────────────────────────────────────────────

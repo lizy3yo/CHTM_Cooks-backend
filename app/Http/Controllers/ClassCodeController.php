@@ -140,7 +140,9 @@ class ClassCodeController extends Controller
             $query = ClassCode::where('is_active', true)->where('is_archived', false);
         }
 
-        $populate = $request->boolean('populate', false);
+        // Students never get their classmates' details (names, emails, ids).
+        $isStudent = $user->role === 'student';
+        $populate = !$isStudent && $request->boolean('populate', false);
 
         $classes = $query
             ->orderBy('academic_year', 'desc')
@@ -149,7 +151,13 @@ class ClassCodeController extends Controller
             ->get();
 
         return response()->json([
-            'classCodes' => $classes->map(fn(ClassCode $c) => $this->transformClassCode($c, $populate))
+            'classCodes' => $classes->map(function (ClassCode $c) use ($populate, $isStudent, $user) {
+                $res = $this->transformClassCode($c, $populate);
+                if ($isStudent) {
+                    $res['studentIds'] = [(string) $user->id];
+                }
+                return $res;
+            })
         ]);
     }
 
@@ -161,6 +169,18 @@ class ClassCodeController extends Controller
         }
 
         $populate = $request->boolean('populate', false);
+
+        // The roster (names, emails) is for the superadmin and admin, and for
+        // an instructor only on the classes they teach.
+        if ($populate) {
+            $user = auth()->user();
+            $allowed = in_array($user->role, ['superadmin', 'admin'], true)
+                || ($user->role === 'instructor' && DB::table('class_code_instructor')
+                    ->where('class_code_id', $class->id)->where('user_id', $user->id)->exists());
+            if (!$allowed) {
+                return response()->json(['error' => 'Forbidden'], 403);
+            }
+        }
 
         return response()->json([
             'classCode' => $this->transformClassCode($class, $populate)
