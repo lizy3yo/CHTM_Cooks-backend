@@ -21,6 +21,7 @@ use App\Http\Controllers\ReportTablesController;
 use App\Http\Controllers\InventoryReportsController;
 use App\Http\Controllers\DataImportController;
 use App\Http\Controllers\SecurityAuditController;
+use App\Http\Controllers\RoleDashboardController;
 
 Route::prefix('auth')->group(function () {
     Route::post('/login', [AuthController::class, 'login']);
@@ -260,6 +261,11 @@ Route::middleware('jwt.auth:superadmin')->group(function () {
     Route::get('/auth/audit-events', [SecurityAuditController::class, 'getAuthEvents']);
     Route::get('/audit/request-events', [SecurityAuditController::class, 'getRequestEvents']);
 });
+
+// Role dashboards: read-only figures no other endpoint provides, one per role.
+Route::middleware('jwt.auth:superadmin')->get('/dashboard/superadmin', [RoleDashboardController::class, 'superadmin']);
+Route::middleware('jwt.auth:instructor')->get('/dashboard/instructor', [RoleDashboardController::class, 'instructor']);
+Route::middleware('jwt.auth:student')->get('/dashboard/student', [RoleDashboardController::class, 'student']);
 
 // Borrowing policy: read by any signed-in user (Transactions), changed by staff.
 Route::middleware('jwt.auth')->get('/borrow-settings', [SecurityAuditController::class, 'getBorrowSettings']);
