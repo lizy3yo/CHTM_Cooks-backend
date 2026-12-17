@@ -7,6 +7,7 @@ use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
 use App\Helpers\JwtHelper;
 use App\Models\User;
+use App\Services\UserSessions;
 use Illuminate\Support\Facades\Auth;
 
 class JwtAuthenticate
@@ -41,6 +42,12 @@ class JwtAuthenticate
         if (!$user->is_active) {
             return response()->json(['error' => 'Account is inactive'], 401);
         }
+
+        // Ended (Force Logout, sign-out) or idle sessions are refused.
+        if ($code = UserSessions::check($payload, $user, $request, true)) {
+            return response()->json(['error' => UserSessions::message($code), 'code' => $code], 401);
+        }
+        $request->attributes->set('session_id', $payload['sid'] ?? null);
 
         // Bind user to the Laravel Auth guard context
         Auth::setUser($user);

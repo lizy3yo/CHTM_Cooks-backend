@@ -39,6 +39,32 @@ class OperationsDashboardController extends Controller
     ];
 
     /**
+     * Items needing attention: none on the shelf, or at/below the reorder
+     * level (see StockLedger::level), plus units under repair and counts
+     * waiting for approval.
+     */
+    private function stockAlerts(): array
+    {
+        $items = \App\Models\InventoryItem::where('archived', false)->get(['id', 'quantity', 'donations', 'reorder_level', 'under_repair']);
+        $withLevel = $items->whereNotNull('reorder_level');
+        $out = \App\Services\AvailabilityService::currentlyOut($withLevel->pluck('id')->map(fn ($id) => (int) $id)->all());
+        $low = 0;
+        $none = 0;
+        foreach ($items as $item) {
+            $shelf = max(0, (int) $item->quantity) + max(0, (int) $item->donations);
+            $level = \App\Services\StockLedger::level($shelf, $shelf + ($out[$item->id] ?? 0), $item->reorder_level !== null ? (int) $item->reorder_level : null);
+            if ($level === 'out') $none++;
+            elseif ($level === 'low') $low++;
+        }
+        return [
+            'low' => $low,
+            'out' => $none,
+            'underRepair' => (int) $items->sum('under_repair'),
+            'countsAwaitingApproval' => \Illuminate\Support\Facades\Schema::hasTable('stock_counts') ? DB::table('stock_counts')->where('status', 'submitted')->count() : 0,
+        ];
+    }
+
+    /**
      * GET /api/dashboard/operations
      */
     public function overview()
@@ -75,10 +101,45 @@ class OperationsDashboardController extends Controller
                 ->whereHas('borrowRequest', fn ($q) => $q->whereIn('status', BorrowRequest::OUT_STATUSES))
                 ->sum('quantity');
 
+            // Cards added with the redesign. Each part is optional: one failing
+            // read leaves its card empty instead of blanking the dashboard.
+            $insights = new \App\Services\DashboardInsights($now);
+            $part = function (callable $fn) {
+                try {
+                    return $fn();
+                } catch (\Throwable $e) {
+                    report($e);
+                    return null;
+                }
+            };
+            $history = $part(fn () => $insights->kpiHistory());
+            if ($history) {
+                // The last point is today: use the live figures so the line ends on the number shown.
+                $live = [
+                    'underReview' => $pipeline['underReview'],
+                    'approved' => $pipeline['approved'],
+                    'out' => $pipeline['borrowed'] + $pipeline['pendingReturn'],
+                    'overdue' => $pipeline['overdue'],
+                    'replacements' => ReplacementObligation::where('status', 'pending')->count(),
+                ];
+                foreach ($live as $k => $v) {
+                    $history[$k][count($history[$k]) - 1] = $v;
+                }
+            }
+
             return response()->json([
                 'pipeline' => $pipeline,
+                'kpiHistory' => $history,
+                'tasks' => $part(fn () => $insights->tasks()),
+                'watch' => $part(fn () => $insights->students()),
+                'stockRows' => $part(fn () => $insights->stockRows()),
+                'equipmentOut' => $part(fn () => $insights->equipmentOut()),
+                'mostBorrowed' => $part(fn () => $insights->mostBorrowed()),
+                'trend' => $part(fn () => $insights->trend()),
+                'walkInsOut' => $part(fn () => $insights->walkInsOut()),
                 'itemsOut' => $itemsOut,
                 'replacementsPending' => ReplacementObligation::where('status', 'pending')->count(),
+                'stock' => $this->stockAlerts(),
                 'queues' => [
                     // Oldest first: a review queue is worked first-in, first-out.
                     'underReview' => $this->queue(self::STAGES['underReview'], 'created_at', $now),

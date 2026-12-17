@@ -83,7 +83,8 @@ class InventoryVariance
                 $rows = [];
 
                 foreach (InventoryItem::where('archived', false)->get() as $item) {
-                    $onHand = (int) $item->quantity + (int) $item->donations;
+                    // In the lab: on the shelf or being repaired.
+                    $onHand = (int) $item->quantity + (int) $item->donations + (int) ($item->under_repair ?? 0);
                     $out = $outstanding[$item->id]['out'] ?? 0;
                     $owed = $outstanding[$item->id]['owed'] ?? 0;
                     $before = (int) $item->eom_count;
@@ -158,8 +159,22 @@ class InventoryVariance
             $result[(int) $itemId]['out'] = (int) $units;
         }
 
+        // Units lent over the counter are out on loan too, not lost.
+        $walkIns = \App\Models\WalkInTransactionItem::query()
+            ->whereIn('walk_in_transaction_id', WalkInTransaction::where('status', 'borrowed')->select('id'))
+            ->whereNotNull('item_id')
+            ->selectRaw('item_id, SUM(quantity) as units')
+            ->groupBy('item_id')
+            ->pluck('units', 'item_id');
+        foreach ($walkIns as $itemId => $units) {
+            $result[(int) $itemId]['out'] = ($result[(int) $itemId]['out'] ?? 0) + (int) $units;
+        }
+
+        // The shelf is short by the pieces lost or broken that have not come
+        // back yet. A ratio (1:3) asks the student for more than that, but
+        // only the lost pieces left the shelf.
         $owed = ReplacementObligation::where('status', 'pending')
-            ->selectRaw('item_id, SUM(amount - amount_paid) as units')
+            ->selectRaw('item_id, SUM(CASE WHEN quantity > amount_paid THEN quantity - amount_paid ELSE 0 END) as units')
             ->groupBy('item_id')
             ->pluck('units', 'item_id');
 
@@ -269,21 +284,23 @@ class InventoryVariance
         }
 
         if (Schema::hasColumn('replacement_obligations', 'surplus_quantity')) {
+            // Pieces handed in beyond the ones lost or broken (a 1:3 ratio, or
+            // more than was asked) are extra on the shelf.
             $surplus = ReplacementObligation::with('student')
-                ->where('surplus_quantity', '>', 0)
+                ->whereRaw('amount_paid + surplus_quantity > quantity')
                 ->whereBetween('updated_at', [$start, $end])
                 ->get();
 
             foreach ($surplus as $ob) {
-                $owed = (int) $ob->amount;
-                $given = $owed + (int) $ob->surplus_quantity;
+                $owed = (int) $ob->quantity;
+                $given = (int) $ob->amount_paid + (int) $ob->surplus_quantity;
                 $entries[] = [
                     'id' => 'surplus-' . $ob->id,
                     'source' => 'replacement_surplus',
                     'itemId' => (string) $ob->item_id,
                     'itemName' => $ob->item_name,
                     'category' => $category($ob->item_id, $ob->item_category),
-                    'quantity' => (int) $ob->surplus_quantity,
+                    'quantity' => $given - $owed,
                     'date' => ($ob->resolution_date ?? $ob->updated_at)->toIso8601String(),
                     'person' => self::fullName($ob->student, 'Unknown Student'),
                     'reference' => self::requestCode($ob->borrow_request_id),
@@ -327,6 +344,9 @@ class InventoryVariance
         $entries = [];
 
         foreach (self::adjustments($start, $end) as $adj) {
+            if ($adj['writtenOff'] > 0 && $adj['delta'] === 0) {
+                $adj['delta'] = -$adj['writtenOff'];
+            }
             if ($adj['transfer'] || $adj['delta'] === 0 || ($adj['delta'] > 0) !== $additions) {
                 continue;
             }
@@ -383,7 +403,11 @@ class InventoryVariance
                     'reason' => $reason,
                     'actor' => $log->user_name,
                     'at' => Carbon::parse($log->timestamp),
-                    'transfer' => (bool) preg_match('/^(walk-in|confidential)/i', $reason),
+                    // Loans and repairs move units without the school losing them.
+                    'transfer' => (bool) preg_match('/^(walk-in|confidential|repair)/i', $reason),
+                    // Units written off from repair: nothing left the shelf,
+                    // but the school no longer owns them.
+                    'writtenOff' => (int) ($log->metadata['writtenOff'] ?? 0),
                 ];
             })
             ->values();
@@ -412,7 +436,7 @@ class InventoryVariance
 
             foreach ($lines as $line) {
                 $entries[] = [
-                    'id' => 'loan-' . $line->id,
+                    'id' => 'borrow-' . $line->id,
                     'kind' => 'unreturned',
                     'itemId' => (string) $line->item_id,
                     'itemName' => $line->name,
@@ -424,7 +448,7 @@ class InventoryVariance
                     'requestId' => (string) $req->id,
                     'reason' => $req->status === 'pending_return'
                         ? 'Handed back, awaiting inspection'
-                        : ($overdue ? 'Not returned by the due date' : 'Out on loan'),
+                        : ($overdue ? 'Not returned by the due date' : 'Still borrowed'),
                     'open' => true,
                     'daysOutstanding' => $daysSince($req->picked_up_at ?? $req->created_at),
                     'daysOverdue' => $overdue ? max(1, (int) ceil($req->return_date->diffInHours($now, true) / 24)) : 0,
@@ -443,7 +467,7 @@ class InventoryVariance
             : collect();
 
         foreach (ReplacementObligation::with('student')->where('status', 'pending')->get() as $ob) {
-            $balance = max(0, (int) $ob->amount - (int) $ob->amount_paid);
+            $balance = max(0, (int) $ob->quantity - (int) $ob->amount_paid);
             if ($balance === 0) {
                 continue;
             }
@@ -486,7 +510,7 @@ class InventoryVariance
                     'person' => $walkIn->student_name . ' (walk-in)',
                     'reference' => $walkIn->reference,
                     'requestId' => null,
-                    'reason' => $overdue ? 'Not returned by the due date' : 'Out on loan',
+                    'reason' => $overdue ? 'Not returned by the due date' : 'Still borrowed',
                     'open' => true,
                     'daysOutstanding' => $daysSince($borrowedAt),
                     'daysOverdue' => $overdue ? max(1, (int) ceil(Carbon::parse($walkIn->return_date)->diffInHours($now, true) / 24)) : 0,
@@ -537,14 +561,19 @@ class InventoryVariance
         };
 
         foreach (self::adjustments($since, $now) as $adj) {
-            $add($adj['itemId'], $adj['delta']);
+            // Walk-ins and repairs move units the school still owns; they are
+            // counted below as out on loan or under repair, like requests.
+            if (preg_match('/^(walk-in|repair)/i', $adj['reason'])) {
+                continue;
+            }
+            $add($adj['itemId'], $adj['writtenOff'] > 0 && $adj['delta'] === 0 ? -$adj['writtenOff'] : $adj['delta']);
         }
         foreach (Donation::where('created_at', '>=', $since)->get() as $d) {
             $add($d->inventory_item_id, (int) $d->quantity);
         }
         if (Schema::hasColumn('replacement_obligations', 'surplus_quantity')) {
-            foreach (ReplacementObligation::where('surplus_quantity', '>', 0)->where('updated_at', '>=', $since)->get() as $ob) {
-                $add($ob->item_id, (int) $ob->surplus_quantity);
+            foreach (ReplacementObligation::whereRaw('amount_paid + surplus_quantity > quantity')->where('updated_at', '>=', $since)->get() as $ob) {
+                $add($ob->item_id, (int) $ob->amount_paid + (int) $ob->surplus_quantity - (int) $ob->quantity);
             }
         }
         if (Schema::hasColumn('borrow_request_items', 'over_returned_quantity')) {
@@ -560,7 +589,7 @@ class InventoryVariance
                 continue;
             }
 
-            $actual = (int) $item->quantity + (int) $item->donations
+            $actual = (int) $item->quantity + (int) $item->donations + (int) ($item->under_repair ?? 0)
                 + ($outstanding[$item->id]['out'] ?? 0)
                 + ($outstanding[$item->id]['owed'] ?? 0);
             $expected = (int) $item->eom_count + ($logged[$item->id] ?? 0);

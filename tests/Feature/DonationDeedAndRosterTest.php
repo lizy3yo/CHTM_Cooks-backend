@@ -151,7 +151,8 @@ class DonationDeedAndRosterTest extends TestCase
         $created = $this->decrypt($this->send('POST', '/api/donations/deeds', $this->deedPayload(), $this->auth($custodian)));
         $id = $created['donations'][0]['id'];
 
-        foreach (['student', 'admin'] as $role) {
+        // Students never manage donations; admin does (approved permission table).
+        foreach (['student'] as $role) {
             $headers = $this->auth($this->user($role));
             $this->send('POST', '/api/donations/deeds', $this->deedPayload(), $headers)->assertStatus(403);
             $this->send('PUT', "/api/donations/{$id}", ['quantity' => 99], $headers)->assertStatus(403);
@@ -159,15 +160,16 @@ class DonationDeedAndRosterTest extends TestCase
             $this->send('DELETE', "/api/donations/{$id}", [], $headers)->assertStatus(403);
         }
         $this->assertSame(2, Donation::count());
+        $this->send('PATCH', "/api/donations/{$id}", ['quantityToAdd' => 1], $this->auth($this->user('admin')))->assertStatus(200);
     }
 
-    public function test_public_registration_cannot_create_staff(): void
+    public function test_public_registration_is_disabled(): void
     {
-        foreach (['superadmin', 'custodian', 'instructor', 'admin'] as $role) {
+        foreach (['student', 'superadmin', 'custodian', 'instructor', 'admin'] as $role) {
             $this->send('POST', '/api/auth/register', [
                 'email' => "{$role}@example.com", 'password' => 'Secret#123',
                 'firstName' => 'A', 'lastName' => 'B', 'role' => $role,
-            ])->assertStatus(400);
+            ])->assertStatus(404);
         }
         $this->assertSame(0, User::count());
     }
@@ -213,8 +215,8 @@ class DonationDeedAndRosterTest extends TestCase
 
         $response = $this->send('POST', '/api/borrow-requests', [
             'classCodeId' => $classId, 'purpose' => 'Knife skills practical',
-            'borrowDate' => now()->addDay()->setTime(8, 0)->toIso8601String(),
-            'returnDate' => now()->addDays(2)->setTime(17, 0)->toIso8601String(),
+            'borrowDate' => now('Asia/Manila')->addDays(2)->setTime(8, 0)->toIso8601String(),
+            'returnDate' => now('Asia/Manila')->addDays(2)->setTime(17, 0)->toIso8601String(),
             'items' => [['itemId' => $itemId, 'quantity' => 1]],
         ], $this->auth($student));
 

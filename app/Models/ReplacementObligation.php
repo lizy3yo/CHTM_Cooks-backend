@@ -4,9 +4,14 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class ReplacementObligation extends Model
 {
+    /** Pieces a student brings back for each piece lost or broken, unless staff change it. */
+    public const DEFAULT_RATIO = 3;
+    public const MAX_RATIO = 10;
+
     protected $table = 'replacement_obligations';
 
     protected $fillable = [
@@ -16,6 +21,8 @@ class ReplacementObligation extends Model
         'item_name',
         'item_category',
         'quantity',
+        'ratio',
+        'unit_price',
         'type',
         'status',
         'amount',
@@ -34,6 +41,8 @@ class ReplacementObligation extends Model
 
     protected $casts = [
         'quantity' => 'integer',
+        'ratio' => 'integer',
+        'unit_price' => 'float',
         'amount' => 'integer',
         'amount_paid' => 'integer',
         'surplus_quantity' => 'integer',
@@ -65,5 +74,10 @@ class ReplacementObligation extends Model
     public function updater(): BelongsTo
     {
         return $this->belongsTo(User::class, 'updated_by');
+    }
+
+    public function events(): HasMany
+    {
+        return $this->hasMany(ReplacementObligationEvent::class, 'obligation_id')->orderByDesc('created_at')->orderByDesc('id');
     }
 }

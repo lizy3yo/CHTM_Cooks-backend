@@ -4,6 +4,7 @@ namespace App\Models;
 
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Database\Factories\UserFactory;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
@@ -91,5 +92,24 @@ class User extends Authenticatable
     public function instructingClasses()
     {
         return $this->belongsToMany(ClassCode::class, 'class_code_instructor', 'user_id', 'class_code_id');
+    }
+
+    /**
+     * Serve profile photos through Cloudinary delivery transformations: automatic
+     * modern format (WebP/AVIF) and quality, capped at 400px wide (the largest
+     * avatar in the UI is 192 CSS px, so this covers 2x screens). The stored
+     * original is untouched. Non-Cloudinary URLs and URLs that already carry a
+     * transformation are returned as-is, so the accessor is idempotent.
+     */
+    protected function profilePhotoUrl(): Attribute
+    {
+        return Attribute::get(fn (?string $value) => $value === null
+            ? null
+            : preg_replace(
+                '#^(https://res\.cloudinary\.com/[^/]+/image/upload/)(v\d+/)#',
+                '$1f_auto,q_auto,c_limit,w_400/$2',
+                $value,
+                1
+            ));
     }
 }

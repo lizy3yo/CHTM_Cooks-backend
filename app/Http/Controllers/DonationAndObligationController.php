@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\StockLedger;
 use Illuminate\Http\Request;
 use App\Models\Donation;
 use App\Models\DonationDeed;
@@ -19,6 +20,7 @@ use DB;
 use App\Services\ChangeSignatures;
 use App\Services\InventoryVariance;
 use App\Services\StreamService;
+use App\Services\ReplacementCases;
 
 class DonationAndObligationController extends Controller
 {
@@ -83,6 +85,10 @@ class DonationAndObligationController extends Controller
 
     public function getDonations(Request $request)
     {
+        // Donor names and values are for staff only.
+        if (auth()->user()?->role === 'student') {
+            return response()->json(['error' => 'Forbidden'], 403);
+        }
         $query = Donation::query()->with(['item', 'creator', 'deed']);
 
         if ($request->filled('search')) {
@@ -120,6 +126,9 @@ class DonationAndObligationController extends Controller
 
     public function getDonationById($id)
     {
+        if (auth()->user()?->role === 'student') {
+            return response()->json(['error' => 'Forbidden'], 403);
+        }
         $donation = Donation::find($id);
         if (!$donation) {
             return response()->json(['error' => 'Donation record not found'], 404);
@@ -194,12 +203,23 @@ class DonationAndObligationController extends Controller
             if ($invItem->category_id) {
                 InventoryCategory::where('id', $invItem->category_id)->increment('item_count');
             }
+            StockLedger::opening($invItem, 'donation', [
+                'reason' => 'Donated by ' . $request->donorName,
+                'sourceType' => 'donation',
+                'sourceLabel' => $receiptNumber,
+            ]);
 
             $inventoryItemId = $invItem->id;
         } else {
             // Add quantity to existing inventory item
             $invItem = InventoryItem::find($request->inventoryItemId);
-            $invItem->increment('donations', $request->quantity);
+            StockLedger::move($invItem->id, (int) $request->quantity, 'donation', [
+                'bucket' => 'donations',
+                'reason' => 'Donated by ' . $request->donorName,
+                'sourceType' => 'donation',
+                'sourceLabel' => $receiptNumber,
+            ]);
+            $invItem->refresh();
             if (!InventoryVariance::available()) {
                 $invItem->eom_count += $request->quantity;
                 $invItem->save();
@@ -259,7 +279,14 @@ class DonationAndObligationController extends Controller
         if ($donation->inventory_item_id) {
             $invItem = InventoryItem::find($donation->inventory_item_id);
             if ($invItem) {
-                $invItem->increment('donations', $qtyToAdd);
+                StockLedger::move($invItem->id, (int) $qtyToAdd, 'donation', [
+                    'bucket' => 'donations',
+                    'reason' => 'More units donated by ' . $donation->donor_name,
+                    'sourceType' => 'donation',
+                    'sourceId' => $donation->id,
+                    'sourceLabel' => $donation->receipt_number,
+                ]);
+                $invItem->refresh();
                 if (!InventoryVariance::available()) {
                     $invItem->eom_count += $qtyToAdd;
                     $invItem->save();
@@ -312,7 +339,14 @@ class DonationAndObligationController extends Controller
             if ($donation->inventory_item_id) {
                 $invItem = InventoryItem::find($donation->inventory_item_id);
                 if ($invItem) {
-                    $invItem->increment('donations', $diff);
+                    StockLedger::move($invItem->id, (int) $diff, 'donation_edit', [
+                        'bucket' => 'donations',
+                        'reason' => "Donation corrected from {$oldQty} to {$request->quantity}",
+                        'sourceType' => 'donation',
+                        'sourceId' => $donation->id,
+                        'sourceLabel' => $donation->receipt_number,
+                    ]);
+                    $invItem->refresh();
                     if (!InventoryVariance::available()) {
                         $invItem->eom_count += $diff;
                         $invItem->save();
@@ -338,8 +372,14 @@ class DonationAndObligationController extends Controller
         // Subtract quantity from inventory
         if ($donation->inventory_item_id) {
             $invItem = InventoryItem::find($donation->inventory_item_id);
-            if ($invItem) {
-                $invItem->decrement('donations', min($donation->quantity, $invItem->donations));
+            if ($invItem && min($donation->quantity, $invItem->donations) > 0) {
+                StockLedger::move($invItem->id, -min((int) $donation->quantity, (int) $invItem->donations), 'donation_removed', [
+                    'bucket' => 'donations',
+                    'reason' => 'Donation record deleted',
+                    'sourceType' => 'donation',
+                    'sourceId' => $donation->id,
+                    'sourceLabel' => $donation->receipt_number,
+                ]);
             }
         }
 
@@ -355,7 +395,7 @@ class DonationAndObligationController extends Controller
     }
 
     /** Roles that record and manage donations (admins view only). */
-    private const DONATION_MANAGERS = ['custodian', 'instructor', 'superadmin'];
+    private const DONATION_MANAGERS = ['custodian', 'instructor', 'superadmin', 'admin'];
 
     /** Recording, changing and deleting donations is for the managing roles. */
     private function denyUnlessManager()
@@ -508,7 +548,11 @@ class DonationAndObligationController extends Controller
                     ->first();
 
                 if ($item) {
-                    $item->increment('donations', $quantity);
+                    StockLedger::move($item->id, $quantity, 'donation', [
+                        'bucket' => 'donations',
+                        'reason' => 'Donation received',
+                        'sourceType' => 'donation',
+                    ]);
                     if ($baselineFollows) {
                         $item->increment('eom_count', $quantity);
                     }
@@ -533,6 +577,7 @@ class DonationAndObligationController extends Controller
                         'created_by' => $user->id,
                     ]);
                     $category->increment('item_count');
+                    StockLedger::opening($item, 'donation', ['reason' => 'Donation received (new item)', 'sourceType' => 'donation']);
                     $action = 'new_item';
                 }
 
@@ -688,7 +733,11 @@ class DonationAndObligationController extends Controller
                     ->first();
 
                 if ($item) {
-                    $item->increment('donations', $quantity);
+                    StockLedger::move($item->id, $quantity, 'donation', [
+                        'bucket' => 'donations',
+                        'reason' => 'Donation received',
+                        'sourceType' => 'donation',
+                    ]);
                     if ($baselineFollows) {
                         $item->increment('eom_count', $quantity);
                     }
@@ -711,6 +760,7 @@ class DonationAndObligationController extends Controller
                     if ($category) {
                         $category->increment('item_count');
                     }
+                    StockLedger::opening($item, 'donation', ['reason' => 'Donation received (new item)', 'sourceType' => 'donation']);
                     $action = 'new_item';
                     $newItems++;
                 }
@@ -754,31 +804,49 @@ class DonationAndObligationController extends Controller
     // ==========================================
 
     /**
-     * @param \App\Models\ReplacementObligation|\stdClass $ob
-     * @return array
+     * One replacement case for the screens: who, what, the ratio, the price
+     * kept from when it opened, and (when loaded) its history and class.
+     *
+     * @param \App\Models\ReplacementObligation $ob
      */
-    private function transformObligation($ob)
+    private function transformObligation($ob, array $context = [])
     {
         $student = $ob->student;
         $balance = max(0, $ob->amount - $ob->amount_paid);
+        $price = $ob->unit_price !== null ? (float) $ob->unit_price : null;
+        $req = $context['requests'][(int) $ob->borrow_request_id] ?? null;
+        $events = $ob->relationLoaded('events') ? $ob->events : collect();
+        $pings = $events->where('type', 'ping');
 
         return [
             'id' => (string) $ob->id,
             'borrowRequestId' => (string) $ob->borrow_request_id,
+            'requestCode' => 'REQ-' . strtoupper(substr((string) $ob->borrow_request_id, -6)),
             'studentId' => (string) $ob->student_id,
             'studentName' => $student ? $student->first_name . ' ' . $student->last_name : 'Unknown Student',
             'studentEmail' => $student ? $student->email : '',
+            'studentNumber' => $student?->student_number,
             'studentProfilePhotoUrl' => $student ? $student->profile_photo_url : null,
+            'className' => $req?->classCode ? (trim("{$req->classCode->course_code} - {$req->classCode->section}", ' -') ?: $req->classCode->code) : null,
+            'classTitle' => $req?->classCode?->course_name ?? null,
+            'instructorName' => $req?->instructor ? trim("{$req->instructor->first_name} {$req->instructor->last_name}") : null,
             'itemId' => (string) $ob->item_id,
             'itemName' => $ob->item_name,
             'itemCategory' => $ob->item_category,
+            'itemPicture' => $context['pictures'][(int) $ob->item_id] ?? null,
+            'itemSpecification' => $context['specs'][(int) $ob->item_id] ?? null,
             'quantity' => (int) $ob->quantity,
+            'ratio' => (int) ($ob->ratio ?? 1),
+            'unitPrice' => $price,
+            'totalValue' => $price !== null ? round($price * (int) $ob->amount, 2) : null,
             'type' => $ob->type,
             'status' => $ob->status,
             'amount' => (int) $ob->amount,
             'amountPaid' => (int) $ob->amount_paid,
             'surplusQuantity' => (int) ($ob->surplus_quantity ?? 0),
             'balance' => $balance,
+            'pingCount' => $pings->count(),
+            'lastPingAt' => $pings->first()?->created_at?->toIso8601String(),
             'resolutionType' => $ob->resolution_type,
             'resolutionDate' => $ob->resolution_date ? $ob->resolution_date->toIso8601String() : null,
             'resolutionNotes' => $ob->resolution_notes,
@@ -788,24 +856,66 @@ class DonationAndObligationController extends Controller
             'dueDate' => $ob->due_date ? $ob->due_date->toIso8601String() : null,
             'createdAt' => $ob->created_at->toIso8601String(),
             'updatedAt' => $ob->updated_at->toIso8601String(),
+            'events' => $events->map(fn ($e) => [
+                'id' => (string) $e->id,
+                'type' => $e->type,
+                'actorName' => $e->actor_name,
+                'actorRole' => $e->actor_role,
+                'quantity' => $e->quantity,
+                'unitPrice' => $e->unit_price,
+                'totalValue' => $e->total_value,
+                'oldValue' => $e->old_value,
+                'newValue' => $e->new_value,
+                'note' => $e->note,
+                'reference' => $e->reference,
+                'photoUrl' => $e->photo_url,
+                'createdAt' => $e->created_at?->toIso8601String(),
+            ])->values()->all(),
         ];
+    }
+
+    /** Class, instructor, photo and size for a page of cases, in three queries. */
+    private function obligationContext($obligations): array
+    {
+        $itemIds = $obligations->pluck('item_id')->filter()->unique();
+        $items = InventoryItem::withTrashed()->whereIn('id', $itemIds)->get(['id', 'picture', 'specification'])->keyBy('id');
+        return [
+            'requests' => BorrowRequest::with(['classCode', 'instructor'])
+                ->whereIn('id', $obligations->pluck('borrow_request_id')->filter()->unique())
+                ->get()->keyBy('id')->all(),
+            'pictures' => $items->map(fn ($i) => $i->picture)->all(),
+            'specs' => $items->map(fn ($i) => $i->specification)->all(),
+        ];
+    }
+
+    private function obligationWith(): array
+    {
+        return ReplacementCases::ready() ? ['student', 'events'] : ['student'];
     }
 
     public function getObligations(Request $request)
     {
-        $query = ReplacementObligation::query()->with('student');
+        $query = ReplacementObligation::query()->with($this->obligationWith());
 
         $user = auth()->user();
 
-        // Scope by user
+        // Students see their own cases; instructors the cases from their classes.
         if ($user->role === 'student') {
             $query->where('student_id', $user->id);
-        } elseif ($request->filled('studentId')) {
-            $query->where('student_id', $request->studentId);
+        } else {
+            if ($user->role === 'instructor') {
+                $query->whereIn('borrow_request_id', ReplacementCases::instructorRequestIds($user));
+            }
+            if ($request->filled('studentId')) {
+                $query->where('student_id', $request->studentId);
+            }
         }
 
         if ($request->filled('status')) {
             $query->where('status', $request->status);
+        }
+        if ($request->filled('itemId')) {
+            $query->where('item_id', $request->itemId);
         }
 
         $total = $query->count();
@@ -817,9 +927,10 @@ class DonationAndObligationController extends Controller
                              ->skip(($page - 1) * $limit)
                              ->take($limit)
                              ->get();
+        $context = $this->obligationContext($obligations);
 
         return response()->json([
-            'obligations' => $obligations->map(fn($o) => $this->transformObligation($o)),
+            'obligations' => $obligations->map(fn($o) => $this->transformObligation($o, $context)),
             'total' => $total,
             'page' => $page,
             'limit' => $limit,
@@ -829,27 +940,166 @@ class DonationAndObligationController extends Controller
 
     public function getObligationById($id)
     {
-        $ob = ReplacementObligation::with('student')->find($id);
+        $ob = ReplacementObligation::with($this->obligationWith())->find($id);
         if (!$ob) {
             return response()->json(['error' => 'Replacement obligation not found'], 404);
         }
+        $user = auth()->user();
+        $allowed = $user->role === 'student' ? (string) $ob->student_id === (string) $user->id : ReplacementCases::canFollowUp($user, $ob);
+        if (!$allowed) {
+            return response()->json(['error' => 'You cannot view this replacement case.'], 403);
+        }
         return response()->json([
-            'obligation' => $this->transformObligation($ob)
+            'obligation' => $this->transformObligation($ob, $this->obligationContext(collect([$ob])))
         ]);
+    }
+
+    /** A case staff may follow up, still open, or the error to return. */
+    private function openCaseFor($id)
+    {
+        $ob = ReplacementObligation::find($id);
+        if (!$ob) {
+            return [null, response()->json(['error' => 'Replacement case not found'], 404)];
+        }
+        if (!ReplacementCases::canFollowUp(auth()->user(), $ob)) {
+            return [null, response()->json(['error' => 'Only staff following this class can change this case.'], 403)];
+        }
+        if ($ob->status !== 'pending') {
+            return [null, response()->json(['error' => 'This case is already settled.', 'code' => 'WRONG_STAGE'], 409)];
+        }
+        return [$ob, null];
+    }
+
+    private function freshCase(ReplacementObligation $ob): array
+    {
+        $ob = ReplacementObligation::with($this->obligationWith())->find($ob->id);
+        return $this->transformObligation($ob, $this->obligationContext(collect([$ob])));
+    }
+
+    /** PATCH /replacement-obligations/{id}/ratio: any staff on the class; saved with who and why. */
+    public function changeRatio(Request $request, $id)
+    {
+        [$ob, $error] = $this->openCaseFor($id);
+        if ($error) return $error;
+
+        $validator = Validator::make($request->all(), [
+            'ratio' => 'required|integer|min:1|max:' . ReplacementObligation::MAX_RATIO,
+            'reason' => 'required|string|min:3|max:500',
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['error' => 'Pick a ratio from 1 to ' . ReplacementObligation::MAX_RATIO . ' and say why.', 'details' => $validator->errors()], 400);
+        }
+
+        $ratio = (int) $request->ratio;
+        $old = (int) ($ob->ratio ?? 1);
+        if ($ratio === $old) {
+            return response()->json(['error' => 'That is already the ratio.'], 400);
+        }
+        $owed = (int) $ob->quantity * $ratio;
+        if ($owed < (int) $ob->amount_paid) {
+            return response()->json(['error' => "{$ob->amount_paid} pieces are already received, more than {$owed}. Pick a higher ratio."], 400);
+        }
+
+        DB::transaction(function () use ($ob, $ratio, $old, $owed, $request) {
+            $ob->ratio = $ratio;
+            $ob->amount = $owed;
+            $ob->updated_by = auth()->id();
+            // A lower ratio can leave nothing more to bring.
+            if ($ob->amount_paid >= $ob->amount) {
+                $ob->status = 'replaced';
+                $ob->resolution_date = Carbon::now();
+            }
+            $ob->save();
+            ReplacementCases::log($ob, 'ratio', auth()->user(), [
+                'old_value' => (string) $old,
+                'new_value' => (string) $ratio,
+                'quantity' => $owed,
+                'note' => trim($request->reason),
+            ]);
+        });
+        if ($ob->status === 'replaced') {
+            $this->reconcileRequest($ob->borrow_request_id);
+        }
+        BorrowRequest::whereKey($ob->borrow_request_id)->first()?->touch();
+
+        return response()->json(['obligation' => $this->freshCase($ob)]);
+    }
+
+    /** PATCH /replacement-obligations/{id}/price: this case only; saved with who and why. */
+    public function changePrice(Request $request, $id)
+    {
+        [$ob, $error] = $this->openCaseFor($id);
+        if ($error) return $error;
+
+        $validator = Validator::make($request->all(), [
+            'unitPrice' => 'required|numeric|min:0|max:9999999',
+            'reason' => 'required|string|min:3|max:500',
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['error' => 'Enter a price and say why.', 'details' => $validator->errors()], 400);
+        }
+
+        $old = $ob->unit_price;
+        $price = round((float) $request->unitPrice, 2);
+        $ob->unit_price = $price;
+        $ob->updated_by = auth()->id();
+        $ob->save();
+        ReplacementCases::log($ob, 'price', auth()->user(), [
+            'old_value' => $old !== null ? (string) $old : null,
+            'new_value' => (string) $price,
+            'unit_price' => $price,
+            'total_value' => round($price * (int) $ob->amount, 2),
+            'note' => trim($request->reason),
+        ]);
+        BorrowRequest::whereKey($ob->borrow_request_id)->first()?->touch();
+
+        return response()->json(['obligation' => $this->freshCase($ob)]);
+    }
+
+    /** POST /replacement-obligations/{id}/ping: a notification and email to the student. */
+    public function pingStudent(Request $request, $id)
+    {
+        [$ob, $error] = $this->openCaseFor($id);
+        if ($error) return $error;
+
+        $validator = Validator::make($request->all(), [
+            'message' => 'required|string|min:3|max:1000',
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['error' => 'Write a short message for the student.'], 400);
+        }
+
+        $message = trim($request->message);
+        ReplacementCases::ping($ob, auth()->user(), $message);
+        ReplacementCases::log($ob, 'ping', auth()->user(), ['note' => $message]);
+        $ob->touch();
+
+        return response()->json(['obligation' => $this->freshCase($ob)]);
     }
 
     public function resolveObligation(Request $request, $id)
     {
+        // Receiving a replacement adds stock and can lift a student's
+        // borrowing hold, so only the lab's stock keepers may record it.
+        $actor = auth()->user();
+        if (!$actor || !in_array($actor->role, ['custodian', 'admin', 'superadmin'], true)) {
+            return response()->json(['error' => 'Only the custodian can record a received replacement.'], 403);
+        }
+
         $ob = ReplacementObligation::find($id);
         if (!$ob) {
             return response()->json(['error' => 'Replacement obligation not found'], 404);
+        }
+        if ($ob->status !== 'pending') {
+            return response()->json(['error' => 'This replacement has already been received.', 'code' => 'WRONG_STAGE'], 409);
         }
 
         $validator = Validator::make($request->all(), [
             'resolutionType' => 'required|in:replacement',
             'amountPaid' => 'sometimes|required|integer|min:1',
-            'resolutionNotes' => 'nullable|string',
+            'resolutionNotes' => 'nullable|string|max:1000',
             'paymentReference' => 'nullable|string',
+            'photoUrl' => 'nullable|string|max:500',
         ]);
 
         if ($validator->fails()) {
@@ -857,11 +1107,17 @@ class DonationAndObligationController extends Controller
         }
 
         $user = auth()->user();
+        DB::beginTransaction();
+        $ob = ReplacementObligation::lockForUpdate()->find($id);
+        if ($ob->status !== 'pending') {
+            DB::rollBack();
+            return response()->json(['error' => 'This replacement has already been received.', 'code' => 'WRONG_STAGE'], 409);
+        }
         $remaining = max(0, $ob->amount - $ob->amount_paid);
         $amountPaidInput = $request->integer('amountPaid', $remaining);
 
-        // A custodian may accept more than was owed (one broken glass replaced
-        // with three). Only the debt counts as paid; the rest is surplus stock.
+        // A custodian may accept more than was owed. Only the debt counts as
+        // paid; the rest is extra stock.
         $tracksSurplus = Schema::hasColumn('replacement_obligations', 'surplus_quantity');
         $settled = $tracksSurplus ? min($amountPaidInput, $remaining) : $amountPaidInput;
         $surplus = $amountPaidInput - $settled;
@@ -872,8 +1128,12 @@ class DonationAndObligationController extends Controller
         }
         $ob->resolution_type = $request->resolutionType;
         $ob->resolution_notes = $request->resolutionNotes;
-        $ob->payment_reference = $request->paymentReference;
         $ob->updated_by = $user->id;
+
+        // Like a deed of donation: each receipt keeps a reference, the price
+        // a piece and the total value of what was handed in.
+        $reference = ReplacementCases::ready() ? ReplacementCases::newReceiptReference() : null;
+        $ob->payment_reference = $request->paymentReference ?: $reference;
 
         if ($ob->amount_paid >= $ob->amount) {
             $ob->status = 'replaced';
@@ -881,13 +1141,34 @@ class DonationAndObligationController extends Controller
         }
         $ob->save();
 
+        $price = $ob->unit_price !== null ? (float) $ob->unit_price : null;
+        ReplacementCases::log($ob, 'received', $user, [
+            'quantity' => $amountPaidInput,
+            'unit_price' => $price,
+            'total_value' => $price !== null ? round($price * $amountPaidInput, 2) : null,
+            'old_value' => (string) ($ob->amount_paid - $settled),
+            'new_value' => (string) $ob->amount_paid,
+            'note' => $request->resolutionNotes,
+            'reference' => $reference,
+            'photo_url' => $request->photoUrl,
+        ]);
+
         // Increment stock in inventory since item is replaced/returned
         if ($ob->item_id) {
-            $invItem = InventoryItem::find($ob->item_id);
-            if ($invItem) {
-                $invItem->increment('quantity', $amountPaidInput);
+            if (InventoryItem::withTrashed()->whereKey($ob->item_id)->exists()) {
+                StockLedger::move((int) $ob->item_id, (int) $amountPaidInput, 'replacement_received', [
+                    'reason' => ($surplus > 0
+                        ? "Replacement received ({$surplus} more than owed)"
+                        : 'Replacement received for a ' . ($ob->type === 'missing' ? 'missing' : 'damaged') . ' item')
+                        . ($reference ? " · {$reference}" : ''),
+                    'sourceType' => 'replacement',
+                    'sourceId' => $ob->id,
+                    'sourceLabel' => $ob->borrow_request_id ? 'REQ-' . strtoupper(substr((string) $ob->borrow_request_id, -6)) : null,
+                ]);
             }
         }
+
+        DB::commit();
 
         // Reconcile borrow request status
         $this->reconcileRequest($ob->borrow_request_id);
@@ -896,7 +1177,8 @@ class DonationAndObligationController extends Controller
             'success' => true,
             'message' => 'Replacement obligation updated successfully',
             'settled' => $settled,
-            'surplus' => $surplus
+            'surplus' => $surplus,
+            'reference' => $reference,
         ]);
     }
 

@@ -61,3 +61,16 @@ Schedule::call(fn () => \App\Services\InventoryVariance::closeDue())
     ->hourly()
     ->name('inventory:close-month')
     ->withoutOverlapping();
+
+// Drops audit and failed sign-in rows past their keep period (SecurityAudit).
+Schedule::call(fn () => \App\Services\SecurityAudit::prune())
+    ->daily()
+    ->name('security:prune-audit')
+    ->withoutOverlapping();
+
+// Empties the inventory recycle bin: deleted items and categories older than
+// 30 days are removed for good (the page promises this).
+Schedule::call(fn () => \App\Services\InventoryPurge::run())
+    ->daily()
+    ->name('inventory:purge-deleted')
+    ->withoutOverlapping();

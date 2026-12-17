@@ -44,7 +44,7 @@ class AnalyticsReportController extends Controller
         return ucwords(str_replace('_', ' ', $status));
     }
 
-    private function getPeriodRange(string $period, ?string $from = null, ?string $to = null): array
+    protected function getPeriodRange(string $period, ?string $from = null, ?string $to = null): array
     {
         $end = $to ? Carbon::parse($to) : Carbon::now();
         $end->endOfDay();
@@ -62,10 +62,43 @@ class AnalyticsReportController extends Controller
             $start->subMonths(6)->startOfDay();
             $label = 'Last 6 Months';
         } else {
-            $start->subMonth()->startOfDay();
+            // Month-to-date really starts on the 1st (it used to be the last 30 days).
+            $start->startOfMonth();
             $label = 'Month-to-Date';
         }
         return ['start' => $start, 'end' => $end, 'label' => $label];
+    }
+
+    /**
+     * Instructors see only their own classes: the class filter is limited to
+     * the classes they teach (a class they don't teach matches nothing).
+     */
+    protected function scopeToInstructor(array $filters, $user): array
+    {
+        if (!$user || $user->role !== 'instructor') {
+            return $filters;
+        }
+        $own = DB::table('class_code_instructor')->where('user_id', $user->id)->pluck('class_code_id')
+            ->merge(BorrowRequest::where('instructor_id', $user->id)->whereNotNull('class_code_id')->distinct()->pluck('class_code_id'))
+            ->map(fn ($id) => (string) $id)->unique()->values()->all();
+        $asked = array_values(array_filter((array) ($filters['class_code_id'] ?? []), fn ($v) => $v !== null && $v !== ''));
+        $allowed = $asked ? array_values(array_intersect(array_map('strval', $asked), $own)) : $own;
+        $filters['class_code_id'] = $allowed ?: ['0'];
+        // Other instructors' and custodians' filters don't apply to their view.
+        $filters['instructor_id'] = null;
+        $filters['custodian_id'] = null;
+        return $filters;
+    }
+
+    /** The class / instructor / student / custodian filters on a request query. */
+    protected function applyRequestFilters($query, array $filters)
+    {
+        foreach (['class_code_id', 'instructor_id', 'student_id', 'custodian_id'] as $fk) {
+            if (!empty($filters[$fk])) {
+                $query->whereIn($fk, (array) $filters[$fk]);
+            }
+        }
+        return $query;
     }
 
     private function getReportData(Carbon $start, Carbon $end, string $period, array $filters = []): array
@@ -102,7 +135,7 @@ class AnalyticsReportController extends Controller
 
         $requests = $query->get();
 
-        $borrowRequestsReport = $this->getBorrowRequestsReport($start, $end, $now, $requests);
+        $borrowRequestsReport = $this->getBorrowRequestsReport($start, $end, $now, $requests, $filters);
 
         $filtersInfo = [];
         if (!empty($filters['class_code_id'])) {
@@ -156,10 +189,14 @@ class AnalyticsReportController extends Controller
         $query = WalkInTransaction::with('items')
             ->whereBetween('borrow_date', [$start, $end]);
 
-        // Only the student filter maps onto walk-ins; class/instructor/custodian
-        // filters have no walk-in equivalent, so they are intentionally ignored.
+        // Walk-ins have no class of their own: a class filter matches the
+        // walk-ins of students enrolled in those classes. Instructor and
+        // custodian filters have no walk-in equivalent.
         if (!empty($filters['student_id'])) {
             $query->whereIn('student_id', $filters['student_id']);
+        }
+        if (!empty($filters['class_code_id'])) {
+            $query->whereIn('student_id', \App\Services\StudentIncidents::studentIdsForClasses($filters['class_code_id']) ?: [0]);
         }
         // Scope to a single walk-in borrower (registered student OR guest) by name.
         if (!empty($filters['walk_in_person'])) {
@@ -214,28 +251,55 @@ class AnalyticsReportController extends Controller
         ];
     }
 
-    private function getBorrowRequestsReport(Carbon $start, Carbon $end, Carbon $now, \Illuminate\Database\Eloquent\Collection $requests): array
+    private function getBorrowRequestsReport(Carbon $start, Carbon $end, Carbon $now, \Illuminate\Database\Eloquent\Collection $requests, array $filters = []): array
     {
-        // Overdue count & list
-        $overdueCount = BorrowRequest::overdue($now)->count();
+        $itemsBorrowed = $this->buildItemsBorrowed($requests);
 
-        $overdueList = BorrowRequest::with(['student', 'items'])
+        return [
+            'data' => [
+                'requestsOverTime' => $this->buildRequestsOverTime($requests),
+                'statusBreakdown' => $this->buildStatusBreakdown($requests),
+                'turnaround' => $this->buildTurnaround($start, $end, $filters),
+                'overdueCount' => $this->applyRequestFilters(BorrowRequest::overdue($now), $filters)->count(),
+                'overdueRequests' => $this->buildOverdueRequests($now, $filters),
+                'peakHeatmap' => $this->buildPeakHeatmap($requests),
+                'borrowingAverages' => $this->buildBorrowingAverages($requests),
+                'itemsBorrowed' => $itemsBorrowed,
+                'itemEntries' => $this->buildItemEntries($requests),
+                'borrowers' => $this->buildBorrowers($requests),
+                'byClass' => $this->buildGroupBreakdown($requests, 'class', $now),
+                'byInstructor' => $this->buildGroupBreakdown($requests, 'instructor', $now)
+            ],
+            'itemsBorrowed' => $itemsBorrowed
+        ];
+    }
+
+    // The builders below each produce one section of the borrow-requests
+    // report. They are separate so no single method grows past what static
+    // analysis (Intelephense) can type-check.
+
+    private function buildOverdueRequests(Carbon $now, array $filters = []): array
+    {
+        $overdueList = $this->applyRequestFilters(BorrowRequest::with(['student', 'items']), $filters)
             ->overdue($now)
             ->orderBy('return_date', 'asc')
             ->limit(20)
             ->get();
 
-        $overdueRequests = $overdueList->map(function ($r) use ($now) {
+        return $overdueList->map(function ($r) use ($now) {
             return [
                 '_id' => (string) $r->id,
                 'studentName' => $r->student ? ($r->student->first_name . ' ' . $r->student->last_name) : 'Unknown Student',
                 'returnDate' => $r->return_date ? $r->return_date->toIso8601String() : null,
-                'daysOverdue' => $r->return_date ? round($now->diffInHours($r->return_date) / 24, 1) : 0,
+                'daysOverdue' => $r->return_date ? round($now->diffInHours($r->return_date, true) / 24, 1) : 0,
                 'itemCount' => $r->items->count()
             ];
         })->toArray();
+    }
 
-        // Group requests by date for chart
+    /** Request counts grouped by date, for the chart. */
+    private function buildRequestsOverTime(\Illuminate\Database\Eloquent\Collection $requests): array
+    {
         $requestsOverTime = [];
         $timelineGroup = $requests->groupBy(fn($r) => $r->created_at->format('Y-m-d'));
         foreach ($timelineGroup as $date => $group) {
@@ -246,7 +310,11 @@ class AnalyticsReportController extends Controller
         }
         usort($requestsOverTime, fn($a, $b) => strcmp($a['date'], $b['date']));
 
-        // Status Breakdown
+        return $requestsOverTime;
+    }
+
+    private function buildStatusBreakdown(\Illuminate\Database\Eloquent\Collection $requests): array
+    {
         $statusBreakdown = [];
         $statusGroup = $requests->groupBy('status');
         foreach ($statusGroup as $status => $group) {
@@ -256,7 +324,12 @@ class AnalyticsReportController extends Controller
             ];
         }
 
-        // Peak Heatmap (dayOfWeek vs hour)
+        return $statusBreakdown;
+    }
+
+    /** Peak heatmap: day of week vs hour. */
+    private function buildPeakHeatmap(\Illuminate\Database\Eloquent\Collection $requests): array
+    {
         $peakHeatmap = [];
         $heatmapCounts = [];
         foreach ($requests as $r) {
@@ -274,8 +347,13 @@ class AnalyticsReportController extends Controller
             ];
         }
 
-        // Turnaround
-        $turnaroundRequests = BorrowRequest::whereBetween('created_at', [$start, $end])
+        return $peakHeatmap;
+    }
+
+    private function buildTurnaround(Carbon $start, Carbon $end, array $filters = []): array
+    {
+        $turnaroundRequests = $this->applyRequestFilters(BorrowRequest::query(), $filters)
+            ->whereBetween('created_at', [$start, $end])
             ->whereNotNull('returned_at')
             ->get();
         $totalApprovalHours = 0; $approvalCount = 0;
@@ -284,26 +362,28 @@ class AnalyticsReportController extends Controller
 
         foreach ($turnaroundRequests as $r) {
             if ($r->approved_at && $r->created_at) {
-                $totalApprovalHours += $r->approved_at->diffInHours($r->created_at);
+                $totalApprovalHours += $r->approved_at->diffInHours($r->created_at, true);
                 $approvalCount++;
             }
             if ($r->released_at && $r->approved_at) {
-                $totalReleaseHours += $r->released_at->diffInHours($r->approved_at);
+                $totalReleaseHours += $r->released_at->diffInHours($r->approved_at, true);
                 $releaseCount++;
             }
             if ($r->returned_at && $r->released_at) {
-                $totalReturnHours += $r->returned_at->diffInHours($r->released_at);
+                $totalReturnHours += $r->returned_at->diffInHours($r->released_at, true);
                 $returnCount++;
             }
         }
 
-        $turnaround = [
+        return [
             'avgApprovalHours' => $approvalCount > 0 ? round($totalApprovalHours / $approvalCount, 1) : 0,
             'avgReleaseHours' => $releaseCount > 0 ? round($totalReleaseHours / $releaseCount, 1) : 0,
             'avgReturnHours' => $returnCount > 0 ? round($totalReturnHours / $returnCount, 1) : 0
         ];
+    }
 
-        // Averages
+    private function buildBorrowingAverages(\Illuminate\Database\Eloquent\Collection $requests): array
+    {
         $totalRequests = $requests->count();
         $totalItemsCount = 0;
         $totalQuantityCount = 0;
@@ -312,13 +392,15 @@ class AnalyticsReportController extends Controller
             $totalQuantityCount += $r->items->sum('quantity');
         }
 
-        $borrowingAverages = [
+        return [
             'avgItemsPerRequest' => $totalRequests > 0 ? round($totalItemsCount / $totalRequests, 1) : 0,
             'avgQuantityPerRequest' => $totalRequests > 0 ? round($totalQuantityCount / $totalRequests, 1) : 0,
             'totalRequests' => $totalRequests
         ];
+    }
 
-        // Items Borrowed
+    private function buildItemsBorrowed(\Illuminate\Database\Eloquent\Collection $requests): array
+    {
         $itemsBorrowedMap = [];
         foreach ($requests as $r) {
             foreach ($r->items as $item) {
@@ -340,7 +422,11 @@ class AnalyticsReportController extends Controller
         $itemsBorrowed = array_values($itemsBorrowedMap);
         usort($itemsBorrowed, fn($a, $b) => $b['totalQuantity'] - $a['totalQuantity']);
 
-        // Item Entries
+        return $itemsBorrowed;
+    }
+
+    private function buildItemEntries(\Illuminate\Database\Eloquent\Collection $requests): array
+    {
         $itemEntries = [];
         foreach ($requests as $r) {
             foreach ($r->items as $item) {
@@ -366,7 +452,11 @@ class AnalyticsReportController extends Controller
             }
         }
 
-        // Borrowers
+        return $itemEntries;
+    }
+
+    private function buildBorrowers(\Illuminate\Database\Eloquent\Collection $requests): array
+    {
         $borrowersMap = [];
         foreach ($requests as $r) {
             if (!$r->student_id) continue;
@@ -386,21 +476,7 @@ class AnalyticsReportController extends Controller
         $borrowers = array_values($borrowersMap);
         usort($borrowers, fn($a, $b) => $b['requestCount'] - $a['requestCount']);
 
-        return [
-            'data' => [
-                'requestsOverTime' => $requestsOverTime,
-                'statusBreakdown' => $statusBreakdown,
-                'turnaround' => $turnaround,
-                'overdueCount' => $overdueCount,
-                'overdueRequests' => $overdueRequests,
-                'peakHeatmap' => $peakHeatmap,
-                'borrowingAverages' => $borrowingAverages,
-                'itemsBorrowed' => $itemsBorrowed,
-                'itemEntries' => $itemEntries,
-                'borrowers' => $borrowers
-            ],
-            'itemsBorrowed' => $itemsBorrowed
-        ];
+        return $borrowers;
     }
 
     private function getLossAndDamageReport(Carbon $start, Carbon $end, array $filters = []): array
@@ -430,6 +506,8 @@ class AnalyticsReportController extends Controller
         // Newest first: the tracking list below shows the latest 30, not the oldest.
         $obligations = $query->orderByDesc('incident_date')->get();
 
+        $prices = InventoryItem::withTrashed()->whereIn('id', $obligations->pluck('item_id')->unique())->pluck('unit_price', 'id');
+
         $todayStart = Carbon::today();
         $last7DaysStart = Carbon::now()->subDays(7)->startOfDay();
         $monthStart = Carbon::now()->startOfMonth();
@@ -446,8 +524,15 @@ class AnalyticsReportController extends Controller
             'mtdDamaged' => $obligations->filter(fn($o) => $o->incident_date >= $monthStart && $o->type === 'damaged')->count(),
             'periodTotal' => $obligations->count(),
             'periodMissing' => $obligations->where('type', 'missing')->count(),
-            'periodDamaged' => $obligations->where('type', 'damaged')->count()
-        ];
+            'periodDamaged' => $obligations->where('type', 'damaged')->count(),
+            // Value and progress of the period's cases
+            // amount = units to replace, amount_paid = units already replaced
+            'periodUnits' => (int) $obligations->sum('amount'),
+            'periodUnitsReplaced' => (int) $obligations->sum('amount_paid'),
+            'periodValue' => round((float) $obligations->sum(fn ($o) => (int) $o->amount * (float) ($prices[$o->item_id] ?? 0)), 2),
+            'periodReplaced' => $obligations->where('status', 'replaced')->count(),
+            'periodPending' => $obligations->where('status', '!=', 'replaced')->count(),
+        ] + $this->writeOffTotals($start, $end);
 
         $lossAndDamageTracking = $obligations->slice(0, 30)->map(function ($o) {
             $req = $o->borrowRequest;
@@ -467,7 +552,7 @@ class AnalyticsReportController extends Controller
                 'requestStatus' => $req ? $req->status : null,
                 'requestCreatedAt' => $req ? $req->created_at->toIso8601String() : null,
                 'requestReturnedAt' => $req ? ($req->returned_at ? $req->returned_at->toIso8601String() : null) : null,
-                'daysToResolve' => ($o->resolution_date && $o->incident_date) ? round($o->resolution_date->diffInHours($o->incident_date) / 24, 1) : null
+                'daysToResolve' => ($o->resolution_date && $o->incident_date) ? round($o->resolution_date->diffInHours($o->incident_date, true) / 24, 1) : null
             ];
         })->values()->toArray();
 
@@ -477,22 +562,173 @@ class AnalyticsReportController extends Controller
         ];
     }
 
+    /**
+     * Requests, items, late returns and damage per class or per instructor,
+     * for the requests in the period.
+     */
+    protected function buildGroupBreakdown(\Illuminate\Database\Eloquent\Collection $requests, string $by, Carbon $now): array
+    {
+        $key = $by === 'class' ? 'class_code_id' : 'instructor_id';
+        $ids = $requests->pluck($key)->filter()->unique()->values();
+        $labels = $by === 'class'
+            ? ClassCode::whereIn('id', $ids)->get()->mapWithKeys(fn ($c) => [$c->id => trim("{$c->course_code} - {$c->section}", ' -')])
+            : User::whereIn('id', $ids)->get()->mapWithKeys(fn ($u) => [$u->id => trim("{$u->first_name} {$u->last_name}")]);
+
+        $rows = [];
+        foreach ($requests->groupBy(fn ($r) => $r->{$key} ?: 0) as $id => $group) {
+            $late = $group->filter(function ($r) use ($now) {
+                if (!$r->return_date) return false;
+                if ($r->returned_at) return $r->returned_at->gt($r->return_date);
+                return in_array($r->status, BorrowRequest::OUT_STATUSES, true) && $r->return_date->lt($now);
+            })->count();
+            $lines = $group->flatMap(fn ($r) => $r->items);
+            $rows[] = [
+                'id' => (string) $id,
+                'label' => $id ? ($labels[$id] ?? 'Unknown') : ($by === 'class' ? 'No class' : 'No instructor'),
+                'requests' => $group->count(),
+                'units' => (int) $lines->sum('quantity'),
+                'late' => $late,
+                'damaged' => $lines->where('inspection_status', 'damaged')->count(),
+                'missing' => $lines->where('inspection_status', 'missing')->count(),
+            ];
+        }
+        usort($rows, fn ($a, $b) => $b['requests'] <=> $a['requests']);
+        return $rows;
+    }
+
+    /**
+     * What the lab's equipment is worth, by category: owned units (on the
+     * shelf, on loan and under repair) times the unit price entered on the item.
+     */
+    private function buildValuation(\Illuminate\Database\Eloquent\Collection $items): array
+    {
+        $out = $this->outByItem($items->pluck('id')->map(fn ($id) => (int) $id)->all());
+        $cats = [];
+        $totals = ['items' => 0, 'priced' => 0, 'units' => 0, 'value' => 0.0];
+        foreach ($items as $item) {
+            $units = max(0, (int) $item->quantity) + max(0, (int) $item->donations) + ($out[$item->id] ?? 0) + (int) ($item->under_repair ?? 0);
+            $price = (float) ($item->unit_price ?? 0);
+            $cat = $item->category ?: 'Uncategorized';
+            $cats[$cat] ??= ['category' => $cat, 'items' => 0, 'priced' => 0, 'units' => 0, 'value' => 0.0];
+            $cats[$cat]['items']++;
+            $cats[$cat]['units'] += $units;
+            $totals['items']++;
+            $totals['units'] += $units;
+            if ($price > 0) {
+                $cats[$cat]['priced']++;
+                $cats[$cat]['value'] += $units * $price;
+                $totals['priced']++;
+                $totals['value'] += $units * $price;
+            }
+        }
+        $rows = array_values(array_map(fn ($c) => ['value' => round($c['value'], 2)] + $c, $cats));
+        usort($rows, fn ($a, $b) => $b['value'] <=> $a['value'] ?: strcmp($a['category'], $b['category']));
+        $totals['value'] = round($totals['value'], 2);
+        return ['totals' => $totals, 'categories' => $rows];
+    }
+
+    /** Units currently out on requests and walk-ins, by item id. */
+    private function outByItem(array $itemIds): array
+    {
+        $out = [];
+        $lines = \App\Models\BorrowRequestItem::whereHas('borrowRequest', fn ($q) => $q->whereIn('status', BorrowRequest::OUT_STATUSES))
+            ->selectRaw('item_id, SUM(quantity) as units')->groupBy('item_id')->get();
+        foreach ($lines as $l) $out[(int) $l->item_id] = (int) $l->units;
+        try {
+            foreach (\App\Services\AvailabilityService::walkInsOut($itemIds) as $id => $units) {
+                $out[(int) $id] = ($out[(int) $id] ?? 0) + (int) $units;
+            }
+        } catch (\Throwable $e) {
+            // walk-ins are a bonus here; the request loans alone still value correctly
+        }
+        return $out;
+    }
+
+    /**
+     * Items nobody borrowed in the period (requests or walk-ins): candidates
+     * to store away or dispose of. Each says when it was last borrowed.
+     */
+    private function buildUnusedItems(Carbon $start, Carbon $end, \Illuminate\Database\Eloquent\Collection $items): array
+    {
+        $used = \App\Models\BorrowRequestItem::whereHas('borrowRequest', fn ($q) => $q->whereBetween('created_at', [$start, $end]))
+            ->distinct()->pluck('item_id')->map(fn ($id) => (int) $id)->all();
+        $usedWalkIn = DB::table('stock_movements')->where('type', 'walk_in_out')->whereBetween('created_at', [$start, $end])
+            ->distinct()->pluck('item_id')->map(fn ($id) => (int) $id)->all();
+        $used = array_flip(array_merge($used, $usedWalkIn));
+
+        $lastBorrowed = DB::table('borrow_request_items')
+            ->join('borrow_requests', 'borrow_requests.id', '=', 'borrow_request_items.borrow_request_id')
+            ->selectRaw('borrow_request_items.item_id, MAX(borrow_requests.created_at) as last_at')
+            ->groupBy('borrow_request_items.item_id')->pluck('last_at', 'item_id');
+
+        return $items->reject(fn ($i) => isset($used[(int) $i->id]))
+            ->map(fn ($i) => [
+                'itemId' => (string) $i->id,
+                'name' => $i->name,
+                'specification' => $i->specification,
+                'category' => $i->category,
+                'location' => $i->location,
+                'owned' => max(0, (int) $i->quantity) + max(0, (int) $i->donations) + (int) ($i->under_repair ?? 0),
+                'lastBorrowedAt' => isset($lastBorrowed[$i->id]) ? Carbon::parse($lastBorrowed[$i->id])->toIso8601String() : null,
+            ])
+            ->sortBy([['lastBorrowedAt', 'asc'], ['name', 'asc']])
+            ->values()->all();
+    }
+
+    /** All stock ins and outs in the period, totalled by kind, from the ledger. */
+    private function buildMovementSummary(Carbon $start, Carbon $end): array
+    {
+        // "change" is a reserved word in MySQL: quote it the way the driver wants.
+        $c = DB::getQueryGrammar()->wrap('change');
+        $rows = DB::table('stock_movements')->whereBetween('created_at', [$start, $end])
+            ->selectRaw("type, COUNT(*) as entries, SUM(CASE WHEN {$c} > 0 THEN {$c} ELSE 0 END) as units_in, SUM(CASE WHEN {$c} < 0 THEN -{$c} ELSE 0 END) as units_out")
+            ->groupBy('type')->get();
+        return $rows->map(fn ($r) => [
+            'type' => $r->type,
+            'label' => \App\Services\StockLedger::TYPES[$r->type] ?? ucfirst(str_replace('_', ' ', $r->type)),
+            'entries' => (int) $r->entries,
+            'unitsIn' => (int) $r->units_in,
+            'unitsOut' => (int) $r->units_out,
+        ])->sortByDesc(fn ($r) => $r['unitsIn'] + $r['unitsOut'])->values()->all();
+    }
+
+    /** Units written off in the period and their value at the item's unit price. */
+    private function writeOffTotals(Carbon $start, Carbon $end): array
+    {
+        $rows = DB::table('stock_movements')
+            ->leftJoin('inventory_items', 'inventory_items.id', '=', 'stock_movements.item_id')
+            ->where('stock_movements.type', 'disposal')
+            ->whereBetween('stock_movements.created_at', [$start, $end])
+            ->get(['stock_movements.change', 'stock_movements.repair_before', 'stock_movements.repair_after', 'inventory_items.unit_price']);
+        $units = 0; $value = 0.0;
+        foreach ($rows as $r) {
+            $u = max(0, -(int) $r->change) + max(0, (int) ($r->repair_before ?? 0) - (int) ($r->repair_after ?? 0));
+            $units += $u;
+            $value += $u * (float) ($r->unit_price ?? 0);
+        }
+        return ['writtenOffUnits' => $units, 'writtenOffValue' => round($value, 2)];
+    }
+
     private function getInventoryReport(Carbon $start, Carbon $end, \Illuminate\Database\Eloquent\Collection $requests, array $itemsBorrowed, array $filters = []): array
     {
         $currentItems = InventoryItem::where('archived', false)->get();
         $adjustments = $this->getStockAdjustments($start, $end);
+        $stockAlerts = $this->buildStockAlerts($currentItems);
 
         return [
-            'summary' => $this->buildInventorySummary($start, $end, $currentItems, $adjustments),
+            'summary' => $this->buildInventorySummary($start, $end, $currentItems, $adjustments, $stockAlerts),
             'requiredItems' => $this->buildRequiredItems($currentItems),
             'mostBorrowedItems' => array_slice($itemsBorrowed, 0, 10),
             'itemsCurrentlyOut' => $this->buildItemsCurrentlyOut($filters),
             'damageRateItems' => $this->buildDamageRateItems($start, $end, $filters),
             'eomVariance' => $this->buildEomVariance($currentItems),
             'varianceDrivers' => $this->buildVarianceDrivers($requests),
-            'stockAlerts' => [],
+            'stockAlerts' => $stockAlerts,
             'stockAdjustments' => $this->buildStockAdjustments($adjustments),
-            'donationRecords' => $this->buildDonationRecords($start, $end)
+            'donationRecords' => $this->buildDonationRecords($start, $end),
+            'valuation' => $this->buildValuation($currentItems),
+            'unusedItems' => $this->buildUnusedItems($start, $end, $currentItems),
+            'movementSummary' => $this->buildMovementSummary($start, $end)
         ];
     }
 
@@ -596,14 +832,58 @@ class AnalyticsReportController extends Controller
             ->values();
     }
 
-    private function buildInventorySummary(Carbon $start, Carbon $end, \Illuminate\Database\Eloquent\Collection $currentItems, \Illuminate\Support\Collection $adjustments): array
+    /**
+     * Items that need attention now: nothing on the shelf ('out'), or the
+     * good units owned at or below the item's reorder level ('low').
+     * Out first, then the lowest stock.
+     */
+    private function buildStockAlerts(\Illuminate\Database\Eloquent\Collection $items): array
+    {
+        $out = \App\Services\AvailabilityService::currentlyOut($items->pluck('id')->map(fn ($id) => (int) $id)->all());
+        $rows = [];
+        foreach ($items as $item) {
+            $shelf = max(0, (int) $item->quantity) + max(0, (int) $item->donations);
+            $owned = $shelf + ($out[$item->id] ?? 0);
+            $reorder = $item->reorder_level !== null ? (int) $item->reorder_level : null;
+            $level = \App\Services\StockLedger::level($shelf, $owned, $reorder);
+            if ($level === 'in') {
+                continue;
+            }
+            $rows[] = [
+                // Older dashboard fields
+                '_id' => (string) $item->id,
+                'name' => $item->name,
+                'picture' => $item->picture,
+                'quantity' => $shelf,
+                'itemId' => (string) $item->id,
+                'itemName' => $item->name,
+                'specification' => $item->specification,
+                'category' => $item->category,
+                'location' => $item->location,
+                'unit' => $item->unit,
+                'status' => $level,
+                'onShelf' => $shelf,
+                'onLoan' => $out[$item->id] ?? 0,
+                'owned' => $owned,
+                'underRepair' => (int) ($item->under_repair ?? 0),
+                'reorderLevel' => $reorder,
+                // How many to buy to get back above the reorder level.
+                'suggestedOrder' => $reorder !== null ? max(0, $reorder + 1 - $owned) : null,
+            ];
+        }
+        usort($rows, fn ($a, $b) => [$a['status'] === 'out' ? 0 : 1, $a['owned']] <=> [$b['status'] === 'out' ? 0 : 1, $b['owned']]);
+        return $rows;
+    }
+
+    private function buildInventorySummary(Carbon $start, Carbon $end, \Illuminate\Database\Eloquent\Collection $currentItems, \Illuminate\Support\Collection $adjustments, array $stockAlerts = []): array
     {
         $totalStockQty = $currentItems->sum('quantity');
         $totalEomQty = $currentItems->sum('eom_count');
         $totalDonationsQty = $currentItems->sum('donations');
         $requiredCount = $currentItems->where('is_required', true)->count();
-        $lowStockCount = 0;
-        $outOfStockCount = 0;
+        $lowStockCount = count(array_filter($stockAlerts, fn ($a) => $a['status'] === 'low'));
+        $outOfStockCount = count(array_filter($stockAlerts, fn ($a) => $a['status'] === 'out'));
+        $underRepairCount = (int) $currentItems->sum('under_repair');
 
         $totalAdjustedAdded = $adjustments->filter(fn($a) => $a->quantity > 0)->sum('quantity');
         $totalAdjustedDeducted = abs($adjustments->filter(fn($a) => $a->quantity < 0)->sum('quantity'));
@@ -616,6 +896,7 @@ class AnalyticsReportController extends Controller
             'requiredCount' => $requiredCount,
             'lowStockCount' => $lowStockCount,
             'outOfStockCount' => $outOfStockCount,
+            'underRepairUnits' => $underRepairCount,
             'stockAdjustmentsAdded' => $totalAdjustedAdded,
             'stockAdjustmentsDeducted' => $totalAdjustedDeducted,
             'stockAdjustmentsCount' => $adjustments->count()
@@ -855,7 +1136,7 @@ class AnalyticsReportController extends Controller
         $totalResolutionDays = 0;
         $resolvedCount = 0;
         foreach ($resolvedObligations as $o) {
-            $totalResolutionDays += $o->resolution_date->diffInHours($o->incident_date) / 24;
+            $totalResolutionDays += $o->resolution_date->diffInHours($o->incident_date, true) / 24;
             $resolvedCount++;
         }
         return $resolvedCount > 0 ? round($totalResolutionDays / $resolvedCount, 1) : 0.0;
@@ -973,30 +1254,8 @@ class AnalyticsReportController extends Controller
 
     private function buildHighIncidentStudents(Carbon $start, Carbon $end, array $filters = []): array
     {
-        $query = ReplacementObligation::whereBetween('incident_date', [$start, $end]);
-        if (!empty($filters['student_id'])) $query->whereIn('student_id', $filters['student_id']);
-        if (!empty($filters['class_code_id'])) $query->whereHas('borrowRequest', fn($q) => $q->whereIn('class_code_id', $filters['class_code_id']));
-        if (!empty($filters['instructor_id'])) $query->whereHas('borrowRequest', fn($q) => $q->whereIn('instructor_id', $filters['instructor_id']));
-        if (!empty($filters['custodian_id'])) $query->whereHas('borrowRequest', fn($q) => $q->whereIn('custodian_id', $filters['custodian_id']));
-
-        $incidents = $query->get(['student_id', 'type'])
-            ->map(fn($o) => ['studentId' => (string) $o->student_id, 'type' => $o->type]);
-
-        // Walk-in damage counts toward a student's record too. Walk-ins have no
-        // instructor or custodian, so those filters exclude them entirely.
-        if (empty($filters['instructor_id']) && empty($filters['custodian_id'])) {
-            $studentIds = !empty($filters['student_id']) ? array_map('intval', $filters['student_id']) : null;
-            if (!empty($filters['class_code_id'])) {
-                $enrolled = StudentIncidents::studentIdsForClasses($filters['class_code_id']);
-                $studentIds = $studentIds === null ? $enrolled : array_values(array_intersect($studentIds, $enrolled));
-            }
-            $incidents = $incidents->concat(StudentIncidents::collect([
-                'from' => $start,
-                'to' => $end,
-                'studentIds' => $studentIds,
-                'includeRequests' => false,
-            ])->map(fn($i) => ['studentId' => $i['studentId'], 'type' => $i['type']]));
-        }
+        $incidents = $this->requestIncidents($start, $end, $filters)
+            ->concat($this->walkInIncidents($start, $end, $filters));
 
         $students = User::whereIn('id', $incidents->pluck('studentId')->unique())->get()->keyBy('id');
 
@@ -1013,6 +1272,43 @@ class AnalyticsReportController extends Controller
                     'damagedCount' => $group->where('type', 'damaged')->count()
                 ];
             })->sortByDesc('incidents')->slice(0, 10)->values()->toArray();
+    }
+
+    /** Borrow-request incidents as ['studentId', 'type'] rows. */
+    private function requestIncidents(Carbon $start, Carbon $end, array $filters): Collection
+    {
+        $query = ReplacementObligation::whereBetween('incident_date', [$start, $end]);
+        if (!empty($filters['student_id'])) $query->whereIn('student_id', $filters['student_id']);
+        if (!empty($filters['class_code_id'])) $query->whereHas('borrowRequest', fn($q) => $q->whereIn('class_code_id', $filters['class_code_id']));
+        if (!empty($filters['instructor_id'])) $query->whereHas('borrowRequest', fn($q) => $q->whereIn('instructor_id', $filters['instructor_id']));
+        if (!empty($filters['custodian_id'])) $query->whereHas('borrowRequest', fn($q) => $q->whereIn('custodian_id', $filters['custodian_id']));
+
+        return $query->get(['student_id', 'type'])
+            ->map(fn($o) => ['studentId' => (string) $o->student_id, 'type' => $o->type])
+            ->toBase();
+    }
+
+    /** Walk-in incidents as ['studentId', 'type'] rows. */
+    private function walkInIncidents(Carbon $start, Carbon $end, array $filters): Collection
+    {
+        // Walk-in damage counts toward a student's record too. Walk-ins have no
+        // instructor or custodian, so those filters exclude them entirely.
+        if (!empty($filters['instructor_id']) || !empty($filters['custodian_id'])) {
+            return collect();
+        }
+
+        $studentIds = !empty($filters['student_id']) ? array_map('intval', $filters['student_id']) : null;
+        if (!empty($filters['class_code_id'])) {
+            $enrolled = StudentIncidents::studentIdsForClasses($filters['class_code_id']);
+            $studentIds = $studentIds === null ? $enrolled : array_values(array_intersect($studentIds, $enrolled));
+        }
+
+        return StudentIncidents::collect([
+            'from' => $start,
+            'to' => $end,
+            'studentIds' => $studentIds,
+            'includeRequests' => false,
+        ])->map(fn(array $i) => ['studentId' => $i['studentId'], 'type' => $i['type']]);
     }
 
     private function buildOverdueStudents(Carbon $now, array $filters = []): array
@@ -1036,7 +1332,7 @@ class AnalyticsReportController extends Controller
                     'profilePhotoUrl' => $student ? $student->profile_photo_url : null,
                     'overdueCount' => $group->count(),
                     'oldestDue' => $oldestReturn ? $oldestReturn->toIso8601String() : null,
-                    'daysOverdue' => $oldestReturn ? round($now->diffInHours($oldestReturn) / 24, 1) : 0
+                    'daysOverdue' => $oldestReturn ? round($now->diffInHours($oldestReturn, true) / 24, 1) : 0
                 ];
             })->sortByDesc('daysOverdue')->slice(0, 10)->values()->toArray();
     }
@@ -1109,7 +1405,7 @@ class AnalyticsReportController extends Controller
 
         try {
             $range = $this->getPeriodRange($period, $from, $to);
-            $report = $this->getReportData($range['start'], $range['end'], $period, $filters);
+            $report = $this->getReportData($range['start'], $range['end'], $period, $this->scopeToInstructor($filters, $user));
             return response()->json($report);
         } catch (\Exception $e) {
             Log::error('Failed to generate analytics report: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
@@ -1140,7 +1436,7 @@ class AnalyticsReportController extends Controller
 
         try {
             $range = $this->getPeriodRange($period, $from, $to);
-            $report = $this->getReportData($range['start'], $range['end'], $period, $filters);
+            $report = $this->getReportData($range['start'], $range['end'], $period, $this->scopeToInstructor($filters, $user));
 
             $summary = [
                 'meta' => $report['meta'],
@@ -1271,7 +1567,7 @@ class AnalyticsReportController extends Controller
 
         try {
             $range = $this->getPeriodRange($period, $from, $to);
-            $report = $this->getReportData($range['start'], $range['end'], $period, $filters);
+            $report = $this->getReportData($range['start'], $range['end'], $period, $this->scopeToInstructor($filters, $user));
 
             // Build CSV payload (single flat file; sections stacked as labeled blocks).
             $csv = $this->generateCsv($report, $range['label'], $user, $sections);
@@ -1349,7 +1645,7 @@ class AnalyticsReportController extends Controller
                     $type = ($a['quantity'] ?? 0) > 0 ? 'Restock' : 'Loss/Damage';
                     $adjRows[] = [$a['itemName'], $type, $a['quantity'], $a['purpose'] ?? '', $a['notes'] ?? '', $fmtDate($a['createdAt'] ?? $a['date'] ?? null, false)];
                 }
-                $blocks[] = ['title' => 'Stock Adjustments', 'header' => ['Item', 'Type', 'Quantity', 'Reason', 'Notes', 'Date'], 'rows' => $adjRows];
+                $blocks[] = ['title' => 'Count Adjustments', 'header' => ['Item', 'Type', 'Quantity', 'Reason', 'Notes', 'Date'], 'rows' => $adjRows];
             }
         }
 

@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to the CHTM Cooks backend API are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.0.1] - 2026-12-17
+
+### Added
+- `POST /api/cart/batch` and the `ifAbsent` option on `POST /api/cart`, so
+  required items are added once without raising quantities (from 1.x).
+
+### Fixed
+- Catalog pages read the equipment out for every item in one grouped query
+  instead of one query per item, and the count still includes walk-ins.
+
+## [2.0.0] - 2026-12-17
+
+### Added
+- Replacement cases: `ratio` (1:3 by default) and `unit_price` columns, and a
+  `replacement_obligation_events` history table (migration
+  `2026_12_17_100000`).
+- `PATCH /api/replacement-obligations/{id}/ratio`,
+  `PATCH /api/replacement-obligations/{id}/price` and
+  `POST /api/replacement-obligations/{id}/ping`.
+- Role dashboards: `GET /api/dashboard/superadmin`, `/instructor`, `/student`.
+- Profile photos and record ids in report, register and walk-in rows.
+- Report tables, the equipment change ledger, the security audit and two-step
+  verification.
+
+### Changed
+- One open request per student, blocked while a replacement case is pending.
+- Booking window: from the day after tomorrow up to `maxAdvanceDays` (now 7),
+  counted in Asia/Manila.
+- Admins can create and adjust equipment; instructors can edit an item's name,
+  category, specification and description only.
+
+### Upgrade notes
+- Run `php artisan migrate` before deploying.
+
+## [1.0.0] - 2026-10-15
+
+The first production release.
+
+[2.0.1]: https://github.com/lizy3yo/CHTM_Cooks-backend/compare/v2.0.0...v2.0.1
+[2.0.0]: https://github.com/lizy3yo/CHTM_Cooks-backend/compare/v1.0.0...v2.0.0
+[1.0.0]: https://github.com/lizy3yo/CHTM_Cooks-backend/releases/tag/v1.0.0
