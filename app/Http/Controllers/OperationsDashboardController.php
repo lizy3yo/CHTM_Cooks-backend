@@ -101,8 +101,42 @@ class OperationsDashboardController extends Controller
                 ->whereHas('borrowRequest', fn ($q) => $q->whereIn('status', BorrowRequest::OUT_STATUSES))
                 ->sum('quantity');
 
+            // Cards added with the redesign. Each part is optional: one failing
+            // read leaves its card empty instead of blanking the dashboard.
+            $insights = new \App\Services\DashboardInsights($now);
+            $part = function (callable $fn) {
+                try {
+                    return $fn();
+                } catch (\Throwable $e) {
+                    report($e);
+                    return null;
+                }
+            };
+            $history = $part(fn () => $insights->kpiHistory());
+            if ($history) {
+                // The last point is today: use the live figures so the line ends on the number shown.
+                $live = [
+                    'underReview' => $pipeline['underReview'],
+                    'approved' => $pipeline['approved'],
+                    'out' => $pipeline['borrowed'] + $pipeline['pendingReturn'],
+                    'overdue' => $pipeline['overdue'],
+                    'replacements' => ReplacementObligation::where('status', 'pending')->count(),
+                ];
+                foreach ($live as $k => $v) {
+                    $history[$k][count($history[$k]) - 1] = $v;
+                }
+            }
+
             return response()->json([
                 'pipeline' => $pipeline,
+                'kpiHistory' => $history,
+                'tasks' => $part(fn () => $insights->tasks()),
+                'watch' => $part(fn () => $insights->students()),
+                'stockRows' => $part(fn () => $insights->stockRows()),
+                'equipmentOut' => $part(fn () => $insights->equipmentOut()),
+                'mostBorrowed' => $part(fn () => $insights->mostBorrowed()),
+                'trend' => $part(fn () => $insights->trend()),
+                'walkInsOut' => $part(fn () => $insights->walkInsOut()),
                 'itemsOut' => $itemsOut,
                 'replacementsPending' => ReplacementObligation::where('status', 'pending')->count(),
                 'stock' => $this->stockAlerts(),
