@@ -215,8 +215,8 @@ class DonationDeedAndRosterTest extends TestCase
 
         $response = $this->send('POST', '/api/borrow-requests', [
             'classCodeId' => $classId, 'purpose' => 'Knife skills practical',
-            'borrowDate' => now()->addDay()->setTime(8, 0)->toIso8601String(),
-            'returnDate' => now()->addDays(2)->setTime(17, 0)->toIso8601String(),
+            'borrowDate' => now('Asia/Manila')->addDays(2)->setTime(8, 0)->toIso8601String(),
+            'returnDate' => now('Asia/Manila')->addDays(2)->setTime(17, 0)->toIso8601String(),
             'items' => [['itemId' => $itemId, 'quantity' => 1]],
         ], $this->auth($student));
 

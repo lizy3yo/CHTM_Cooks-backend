@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\StockLedger;
+use App\Services\ReplacementCases;
 use Illuminate\Http\Request;
 use App\Models\BorrowRequest;
 use App\Models\BorrowRequestItem;
@@ -23,6 +24,7 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Carbon\Carbon;
+use App\Services\SystemSettings;
 use DB;
 use App\Services\ChangeSignatures;
 use App\Services\StreamService;
@@ -498,16 +500,36 @@ class BorrowRequestController extends Controller
     }
 
     /**
+     * The days a student may book: from the day after tomorrow to the end of
+     * the day maxAdvanceDays ahead (never earlier than the first day).
+     *
+     * @return array{0: Carbon, 1: Carbon}
+     */
+    public static function bookingWindow(): array
+    {
+        $ahead = (int) (SystemSettings::get(SystemSettings::BORROWING)['value']['maxAdvanceDays'] ?? 7);
+        // Days are counted on the lab's calendar (Manila), not the server's UTC
+        // clock, so early-morning requests get the same days the students see.
+        $today = Carbon::today('Asia/Manila');
+        $earliest = $today->copy()->addDays(2);
+        $latest = $today->copy()->addDays(max(2, $ahead))->endOfDay();
+
+        return [$earliest, $latest];
+    }
+
+    /**
      * Validates a new borrow request. Returns the 400 response to send, or
      * null when the input is acceptable.
      */
     private function validateCreateInput(Request $request): ?\Illuminate\Http\JsonResponse
     {
-        // Bookings open tomorrow and close at the end of the day after tomorrow.
-        // The student form already enforces this window, but a stale page or a
+        // Bookings open on the day after tomorrow (no same-day or next-day
+        // requests) and close maxAdvanceDays ahead (Borrowing settings, default 7).
+        // The student form enforces the same window, but a stale page or a
         // direct API call would otherwise slip past it.
-        $earliestBorrow = Carbon::today()->addDay()->toDateTimeString();
-        $latestBorrow = Carbon::today()->addDays(2)->endOfDay()->toDateTimeString();
+        [$earliestDay, $latestDay] = self::bookingWindow();
+        $earliestBorrow = $earliestDay->toIso8601String();
+        $latestBorrow = $latestDay->toIso8601String();
 
         $validator = Validator::make($request->all(), [
             'classCodeId' => 'required|integer|exists:class_codes,id',
@@ -524,8 +546,8 @@ class BorrowRequestController extends Controller
             'items.*.itemId' => 'required|integer|exists:inventory_items,id',
             'items.*.quantity' => 'required|integer|min:1'
         ], [
-            'borrowDate.after_or_equal' => 'Same-day requests are not allowed. Choose tomorrow or the day after.',
-            'borrowDate.before_or_equal' => 'Requests can only be booked up to 2 days ahead.',
+            'borrowDate.after_or_equal' => 'Book at least two days ahead. The earliest day you can choose is ' . $earliestDay->format('D, M j') . '.',
+            'borrowDate.before_or_equal' => 'Requests can be booked up to ' . $latestDay->format('D, M j') . '.',
         ]);
 
         if ($validator->fails()) {
@@ -557,15 +579,6 @@ class BorrowRequestController extends Controller
             ], 403);
         }
 
-        // Check if student has active pending requests
-        $hasPending = BorrowRequest::where('student_id', $user->id)
-            ->whereIn('status', ['pending_instructor', 'approved_instructor', 'ready_for_pickup', 'pending_return', 'pending_appeal'])
-            ->exists();
-
-        if ($hasPending) {
-            return response()->json(['error' => 'You already have an active pending request awaiting action.'], 403);
-        }
-
         // The 3-day rule: items kept more than three days past their return
         // date put borrowing on hold until they are back.
         $blocking = OverdueEnforcement::blockingRequest($user->id);
@@ -578,6 +591,16 @@ class BorrowRequestController extends Controller
                     . 'Return it to the custodian to borrow again.',
                 'code' => 'OVERDUE_HOLD',
             ], 403);
+        }
+
+        // Check if student has active pending requests
+        $hasPending = BorrowRequest::where('student_id', $user->id)
+            ->whereIn('status', ['pending_instructor', 'approved_instructor', 'ready_for_pickup', 'borrowed', 'pending_return', 'pending_appeal'])
+            ->exists();
+
+        // One request at a time: the next one opens once this one is returned.
+        if ($hasPending) {
+            return response()->json(['error' => 'You already have a request in progress. You can send a new one after it is returned.', 'code' => 'REQUEST_IN_PROGRESS'], 403);
         }
 
         // Check if student has active replacement obligations or unresolved missing/damaged items
@@ -1048,7 +1071,7 @@ class BorrowRequestController extends Controller
 
         // Create replacement obligations for all items
         foreach ($req->items as $borrowItem) {
-            ReplacementObligation::create([
+            ReplacementCases::open([
                 'borrow_request_id' => $req->id,
                 'student_id' => $req->student_id,
                 'item_id' => $borrowItem->item_id,
@@ -1064,7 +1087,7 @@ class BorrowRequestController extends Controller
                 'incident_notes' => 'Marked missing during return process',
                 'due_date' => Carbon::now()->addDays(7),
                 'created_by' => $user->id,
-            ]);
+            ], $user);
         }
         return null;
         });
@@ -1248,7 +1271,7 @@ class BorrowRequestController extends Controller
 
                         $hasIssues = true;
 
-                        ReplacementObligation::create([
+                        ReplacementCases::open([
                             'borrow_request_id' => $req->id,
                             'student_id' => $req->student_id,
                             'item_id' => $borrowItem->item_id,
@@ -1264,7 +1287,7 @@ class BorrowRequestController extends Controller
                             'incident_notes' => $formattedNotes ?: 'Damaged or missing during return inspection.',
                             'due_date' => $dueDate ?? Carbon::now()->addDays(7),
                             'created_by' => $user->id,
-                        ]);
+                        ], $user);
                         $obligationsCreated++;
                     }
                 }
