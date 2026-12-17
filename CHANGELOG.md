@@ -4,6 +4,16 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-17
+
+### Added
+- `POST /api/cart/batch` and the `ifAbsent` option on `POST /api/cart`, so
+  required items are added once without raising quantities (from 1.x).
+
+### Fixed
+- Catalog pages read the equipment out for every item in one grouped query
+  instead of one query per item, and the count still includes walk-ins.
+
 ## [2.0.0] - 2026-12-17
 
 ### Added
@@ -32,5 +42,6 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The first production release.
 
-[2.0.0]: https://github.com/lizy3yo/CHTM_Cooks-backend/compare/v1.0.0...release/2.0.0
+[2.0.1]: https://github.com/lizy3yo/CHTM_Cooks-backend/compare/v2.0.0...v2.0.1
+[2.0.0]: https://github.com/lizy3yo/CHTM_Cooks-backend/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/lizy3yo/CHTM_Cooks-backend/releases/tag/v1.0.0
