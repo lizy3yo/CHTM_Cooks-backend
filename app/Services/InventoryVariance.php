@@ -170,8 +170,11 @@ class InventoryVariance
             $result[(int) $itemId]['out'] = ($result[(int) $itemId]['out'] ?? 0) + (int) $units;
         }
 
+        // The shelf is short by the pieces lost or broken that have not come
+        // back yet. A ratio (1:3) asks the student for more than that, but
+        // only the lost pieces left the shelf.
         $owed = ReplacementObligation::where('status', 'pending')
-            ->selectRaw('item_id, SUM(amount - amount_paid) as units')
+            ->selectRaw('item_id, SUM(CASE WHEN quantity > amount_paid THEN quantity - amount_paid ELSE 0 END) as units')
             ->groupBy('item_id')
             ->pluck('units', 'item_id');
 
@@ -281,21 +284,23 @@ class InventoryVariance
         }
 
         if (Schema::hasColumn('replacement_obligations', 'surplus_quantity')) {
+            // Pieces handed in beyond the ones lost or broken (a 1:3 ratio, or
+            // more than was asked) are extra on the shelf.
             $surplus = ReplacementObligation::with('student')
-                ->where('surplus_quantity', '>', 0)
+                ->whereRaw('amount_paid + surplus_quantity > quantity')
                 ->whereBetween('updated_at', [$start, $end])
                 ->get();
 
             foreach ($surplus as $ob) {
-                $owed = (int) $ob->amount;
-                $given = $owed + (int) $ob->surplus_quantity;
+                $owed = (int) $ob->quantity;
+                $given = (int) $ob->amount_paid + (int) $ob->surplus_quantity;
                 $entries[] = [
                     'id' => 'surplus-' . $ob->id,
                     'source' => 'replacement_surplus',
                     'itemId' => (string) $ob->item_id,
                     'itemName' => $ob->item_name,
                     'category' => $category($ob->item_id, $ob->item_category),
-                    'quantity' => (int) $ob->surplus_quantity,
+                    'quantity' => $given - $owed,
                     'date' => ($ob->resolution_date ?? $ob->updated_at)->toIso8601String(),
                     'person' => self::fullName($ob->student, 'Unknown Student'),
                     'reference' => self::requestCode($ob->borrow_request_id),
@@ -462,7 +467,7 @@ class InventoryVariance
             : collect();
 
         foreach (ReplacementObligation::with('student')->where('status', 'pending')->get() as $ob) {
-            $balance = max(0, (int) $ob->amount - (int) $ob->amount_paid);
+            $balance = max(0, (int) $ob->quantity - (int) $ob->amount_paid);
             if ($balance === 0) {
                 continue;
             }
@@ -567,8 +572,8 @@ class InventoryVariance
             $add($d->inventory_item_id, (int) $d->quantity);
         }
         if (Schema::hasColumn('replacement_obligations', 'surplus_quantity')) {
-            foreach (ReplacementObligation::where('surplus_quantity', '>', 0)->where('updated_at', '>=', $since)->get() as $ob) {
-                $add($ob->item_id, (int) $ob->surplus_quantity);
+            foreach (ReplacementObligation::whereRaw('amount_paid + surplus_quantity > quantity')->where('updated_at', '>=', $since)->get() as $ob) {
+                $add($ob->item_id, (int) $ob->amount_paid + (int) $ob->surplus_quantity - (int) $ob->quantity);
             }
         }
         if (Schema::hasColumn('borrow_request_items', 'over_returned_quantity')) {

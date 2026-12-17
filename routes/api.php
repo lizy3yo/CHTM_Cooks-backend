@@ -109,6 +109,10 @@ Route::middleware('jwt.auth')->group(function () {
     Route::post('/replacement-obligations/reconcile', [DonationAndObligationController::class, 'reconcile']);
     Route::get('/replacement-obligations/{id}', [DonationAndObligationController::class, 'getObligationById']);
     Route::patch('/replacement-obligations/{id}', [DonationAndObligationController::class, 'resolveObligation']);
+    // Any staff following the class: change the ratio or price, ping the student.
+    Route::patch('/replacement-obligations/{id}/ratio', [DonationAndObligationController::class, 'changeRatio']);
+    Route::patch('/replacement-obligations/{id}/price', [DonationAndObligationController::class, 'changePrice']);
+    Route::post('/replacement-obligations/{id}/ping', [DonationAndObligationController::class, 'pingStudent']);
 
     // Support Tickets
     Route::get('/support', [SupportTicketController::class, 'getTickets']);

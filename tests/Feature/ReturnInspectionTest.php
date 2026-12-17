@@ -150,10 +150,13 @@ class ReturnInspectionTest extends TestCase
         $this->assertSame([$photo], $inspection['photos']);
         $this->assertNotEmpty($inspection['inspectedByName']);
 
-        // One obligation per kind of loss, each for its own units.
+        // One obligation per kind of loss, each for its own units, owed at
+        // the default 1:3 ratio.
         $obligations = ReplacementObligation::where('borrow_request_id', $req->id)->orderBy('type')->get();
         $this->assertSame(['damaged', 'missing'], $obligations->pluck('type')->all());
-        $this->assertSame([1, 1], $obligations->pluck('amount')->all());
+        $this->assertSame([1, 1], $obligations->pluck('quantity')->all());
+        $this->assertSame([3, 3], $obligations->pluck('ratio')->all());
+        $this->assertSame([3, 3], $obligations->pluck('amount')->all());
     }
 
     public function test_good_units_of_a_damaged_line_go_back_on_the_shelf(): void
@@ -197,21 +200,21 @@ class ReturnInspectionTest extends TestCase
         $ob = ReplacementObligation::where('borrow_request_id', $req->id)->firstOrFail();
         $before = $this->stock();
 
-        // One glass broken, three handed in.
+        // One glass broken, so three are owed (1:3); four handed in.
         $response = $this->patchJson("/api/replacement-obligations/{$ob->id}", $this->encrypt([
-            'resolutionType' => 'replacement', 'amountPaid' => 3,
+            'resolutionType' => 'replacement', 'amountPaid' => 4,
         ]), $this->auth($this->user('custodian')));
         $response->assertStatus(200);
         $data = $this->decrypt($response);
 
-        $this->assertSame(1, $data['settled']);
-        $this->assertSame(2, $data['surplus']);
+        $this->assertSame(3, $data['settled']);
+        $this->assertSame(1, $data['surplus']);
 
         $ob->refresh();
         $this->assertSame('replaced', $ob->status);
-        $this->assertSame(1, $ob->amount_paid);
-        $this->assertSame(2, $ob->surplus_quantity);
-        $this->assertSame($before + 3, $this->stock());
+        $this->assertSame(3, $ob->amount_paid);
+        $this->assertSame(1, $ob->surplus_quantity);
+        $this->assertSame($before + 4, $this->stock());
         $this->assertSame('resolved', $req->fresh()->status);
     }
 
@@ -251,8 +254,8 @@ class ReturnInspectionTest extends TestCase
         $submit = fn () => $this->postJson('/api/borrow-requests', $this->encrypt([
             'classCodeId' => $this->classCodeId,
             'purpose' => 'Lab',
-            'borrowDate' => Carbon::tomorrow()->setTime(9, 0)->toIso8601String(),
-            'returnDate' => Carbon::tomorrow()->setTime(17, 0)->toIso8601String(),
+            'borrowDate' => Carbon::today('Asia/Manila')->addDays(2)->setTime(9, 0)->toIso8601String(),
+            'returnDate' => Carbon::today('Asia/Manila')->addDays(2)->setTime(17, 0)->toIso8601String(),
             'items' => [['itemId' => $this->itemId, 'quantity' => 1]],
         ]), $this->auth($this->student));
 
