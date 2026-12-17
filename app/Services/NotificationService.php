@@ -31,9 +31,15 @@ class NotificationService
     /** Roles that can hold the storeroom side of a request. */
     private const STAFF_ROLES = ['custodian', 'admin', 'superadmin'];
 
+    /** Where a request opens for this role: students track it on Request equipment. */
+    private static function requestLink(string $role, $requestId): string
+    {
+        return self::getRolePath($role) . ($role === 'student' ? "?id={$requestId}" : "?requestId={$requestId}");
+    }
+
     private static function getRolePath(string $role): string
     {
-        if ($role === 'student') return '/student/requests';
+        if ($role === 'student') return '/student/request';
         if ($role === 'instructor') return '/instructor/requests';
         if ($role === 'admin') return '/admin/requests';
         if ($role === 'superadmin') return '/superadmin/requests';
@@ -364,7 +370,7 @@ class NotificationService
                 'type' => self::getNotificationType($event),
                 'title' => $copy['title'],
                 'message' => $copy['message'],
-                'link' => self::getRolePath($role) . "?requestId={$request->id}",
+                'link' => self::requestLink($role, $request->id),
                 'borrow_request_id' => $request->id,
                 'metadata' => [
                     'status' => $request->status,
@@ -393,7 +399,7 @@ class NotificationService
                         'requestCode' => $code,
                         'statusLabel' => $statusLabel,
                         'roleLabel' => self::getRoleLabel($role),
-                        'ctaPath' => self::getRolePath($role) . "?requestId={$request->id}",
+                        'ctaPath' => self::requestLink($role, $request->id),
                         'items' => $requestItems,
                         'notes' => $contextNotes,
                         'qrRawValue' => $isStudent ? strval($request->id) : null,

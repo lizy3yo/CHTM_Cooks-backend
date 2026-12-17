@@ -33,7 +33,7 @@ class SystemSettings
             // walk-ins allowed up to 30 days, student bookings up to 2 days ahead.
             self::BORROWING => [
                 'maxStandardDays' => 30,
-                'maxAdvanceDays' => 2,
+                'maxAdvanceDays' => 7,
                 'allowExtendedBorrowing' => false,
                 'maxExtendedDays' => 30,
                 'requireExtendedJustification' => true,
