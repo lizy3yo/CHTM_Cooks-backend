@@ -259,10 +259,10 @@ class StockLedgerTest extends TestCase
 
     // ── permissions ──────────────────────────────────────────────────────────
 
-    public function test_only_custodian_and_superadmin_change_inventory(): void
+    public function test_only_custodian_admin_and_superadmin_change_inventory(): void
     {
         $item = ['name' => 'Whisk', 'category' => 'Tools', 'quantity' => 3];
-        foreach (['student', 'instructor', 'admin'] as $role) {
+        foreach (['student', 'instructor'] as $role) {
             $as = $this->user($role);
             $this->send('POST', '/api/inventory/items', $item, $as)->assertStatus(403);
             $this->send('PATCH', "/api/inventory/items/{$this->itemId}", ['quantity' => 99], $as)->assertStatus(403);
@@ -279,6 +279,7 @@ class StockLedgerTest extends TestCase
 
         $this->send('POST', '/api/inventory/items', $item, $this->custodian)->assertStatus(201);
         $this->send('POST', '/api/inventory/items', $item + ['name' => 'Ladle'], $this->user('superadmin'))->assertStatus(201);
+        $this->send('POST', '/api/inventory/items', $item + ['name' => 'Tongs'], $this->user('admin'))->assertStatus(201);
     }
 
     public function test_only_superadmin_manages_accounts(): void
@@ -401,8 +402,8 @@ class StockLedgerTest extends TestCase
 
         $this->send('POST', "/api/inventory/counts/{$count['id']}/approve", [], $this->custodian)->assertStatus(409);
         $this->assertSame(4, $this->stock());
-        // Admin cannot submit counts.
-        $this->send('POST', '/api/inventory/counts', ['lines' => [['itemId' => $this->itemId, 'counted' => 4]]], $this->user('admin'))->assertStatus(403);
+        // Admin can submit counts too.
+        $this->send('POST', '/api/inventory/counts', ['lines' => [['itemId' => $this->itemId, 'counted' => 4]]], $this->user('admin'))->assertStatus(201);
     }
 
     public function test_low_stock_notifies_custodians_once(): void

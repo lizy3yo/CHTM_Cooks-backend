@@ -220,15 +220,20 @@ Route::middleware('jwt.auth:superadmin,admin,custodian')->group(function () {
     Route::post('/inventory/counts/{id}/reject', [\App\Http\Controllers\StockCountController::class, 'reject'])->where('id', '[0-9]+');
 });
 
-// Only the custodian and superadmin change items, categories and stock.
-Route::middleware('jwt.auth:superadmin,custodian')->group(function () {
+// Instructors may also edit an item's details (name, category, specification,
+// description); updateItem refuses anything else from them.
+Route::middleware('jwt.auth:superadmin,admin,custodian,instructor')->group(function () {
+    Route::patch('/inventory/items/{id}', [InventoryController::class, 'updateItem']);
+});
+
+// The custodian, admin and superadmin change items, categories and stock.
+Route::middleware('jwt.auth:superadmin,admin,custodian')->group(function () {
     Route::post('/inventory/categories', [InventoryController::class, 'createCategory']);
     Route::patch('/inventory/categories/{id}', [InventoryController::class, 'updateCategory']);
     Route::delete('/inventory/categories/{id}', [InventoryController::class, 'deleteCategory']);
 
     Route::post('/inventory/items', [InventoryController::class, 'createItem']);
     Route::post('/inventory/items/bulk', [InventoryController::class, 'bulkCreateItems']);
-    Route::patch('/inventory/items/{id}', [InventoryController::class, 'updateItem']);
     Route::delete('/inventory/items/bulk-delete', [InventoryController::class, 'bulkDeleteItems']);
     Route::delete('/inventory/items/{id}', [InventoryController::class, 'deleteItem']);
     Route::post('/inventory/items/{id}/adjust', [InventoryController::class, 'adjustStock']);

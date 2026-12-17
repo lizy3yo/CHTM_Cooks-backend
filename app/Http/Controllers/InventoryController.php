@@ -773,11 +773,20 @@ class InventoryController extends Controller
             return response()->json(['error' => 'Item not found'], 404);
         }
 
+        // Instructors edit only the descriptive details, never counts or settings.
+        if (auth()->user()?->role === 'instructor') {
+            $allowed = ['name', 'category', 'categoryId', 'specification', 'description'];
+            if (array_diff(array_keys($request->all()), $allowed)) {
+                return response()->json(['error' => 'Instructors can change only the name, category, specification and description.'], 403);
+            }
+        }
+
         $validator = Validator::make($request->all(), [
             'name' => 'sometimes|required|string|max:255',
             'category' => 'sometimes|required|string',
             'categoryId' => 'nullable|integer',
             'specification' => 'nullable|string',
+            'description' => 'nullable|string',
             'toolsOrEquipment' => 'sometimes|nullable|string',
             'picture' => 'nullable|string',
             'quantity' => 'sometimes|required|integer|min:0',
@@ -808,6 +817,12 @@ class InventoryController extends Controller
         if ($request->has('category')) $updateData['category'] = $request->category;
         if ($request->has('categoryId')) $updateData['category_id'] = $request->categoryId;
         if ($request->has('specification')) $updateData['specification'] = $request->specification;
+        if ($request->has('description')) $updateData['description'] = $request->description;
+        // Keep the category name in step when only the id is sent.
+        if ($request->filled('categoryId') && !$request->has('category')) {
+            $categoryName = InventoryCategory::where('id', $request->categoryId)->value('name');
+            if ($categoryName !== null) $updateData['category'] = $categoryName;
+        }
         if ($request->has('toolsOrEquipment')) $updateData['tools_or_equipment'] = $request->toolsOrEquipment ?? '';
         if ($request->has('picture')) $updateData['picture'] = $request->picture;
         // Counts change only through the stock ledger (below).
@@ -1537,8 +1552,17 @@ class InventoryController extends Controller
 
     public function getAllBorrowers(Request $request)
     {
-        $borrowRequestItems = \App\Models\BorrowRequestItem::whereHas('borrowRequest', function($q) {
+        // Instructors see only their own classes, the same rule as the requests list.
+        $user = $request->user();
+        $ownClassIds = $user && $user->role === 'instructor'
+            ? DB::table('class_code_instructor')->where('user_id', $user->id)->pluck('class_code_id')
+            : null;
+
+        $borrowRequestItems = \App\Models\BorrowRequestItem::whereHas('borrowRequest', function($q) use ($user, $ownClassIds) {
                 $q->whereIn('status', ['borrowed', 'pending_return', 'pending_appeal']);
+                if ($ownClassIds !== null) {
+                    $q->where(fn ($own) => $own->where('instructor_id', $user->id)->orWhereIn('class_code_id', $ownClassIds));
+                }
             })
             ->with(['borrowRequest.student', 'borrowRequest.instructor', 'borrowRequest.classCode', 'item'])
             ->get();
