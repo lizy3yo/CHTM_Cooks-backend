@@ -66,11 +66,19 @@ class StudentIncidents
                 'requestId' => (string) $o->borrow_request_id,
                 'studentId' => (string) $o->student_id,
                 'type' => $o->type,
+                'itemId' => $o->item_id ? (string) $o->item_id : null,
                 'itemName' => $o->item_name,
                 'picture' => self::pictureOf($o->item_id),
                 'category' => $o->item_category,
                 'quantity' => (int) $o->amount,
                 'outstanding' => max(0, (int) $o->amount - (int) $o->amount_paid),
+                // Pieces lost or broken, the ratio, what was handed in and the
+                // price a piece kept on the case.
+                'lost' => (int) $o->quantity,
+                'ratio' => (int) ($o->ratio ?? 1),
+                'received' => (int) $o->amount_paid,
+                'unitPrice' => $o->unit_price !== null ? (float) $o->unit_price : null,
+                'obligationId' => (string) $o->id,
                 'status' => $o->status, // pending | replaced
                 'incidentAt' => $o->incident_date?->toIso8601String(),
                 'dueDate' => $o->due_date?->toIso8601String(),
@@ -100,6 +108,7 @@ class StudentIncidents
                         'requestId' => null,
                         'studentId' => (string) $t->student_id,
                         'type' => $i->inspection_status,
+                        'itemId' => $i->item_id ? (string) $i->item_id : null,
                         'itemName' => $i->name,
                         'picture' => self::pictureOf($i->item_id),
                         'category' => $i->category,

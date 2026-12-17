@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\BorrowRequest;
 use App\Models\BorrowRequestEvent;
+use App\Models\ReplacementObligationEvent;
+use App\Services\ReplacementCases;
 use App\Models\ClassCode;
 use App\Models\Donation;
 use App\Models\DonationDeed;
@@ -148,19 +150,39 @@ class ReportTablesController extends AnalyticsReportController
         return array_values(array_intersect(...array_map(fn ($s) => array_values(array_unique($s)), $sets)));
     }
 
+    /** A user's profile photo (cached for the request). */
+    private static function photoOf($userId): ?string
+    {
+        static $photos = [];
+        if (!$userId) return null;
+        if (!array_key_exists((string) $userId, $photos)) {
+            $photos[(string) $userId] = User::find($userId)?->profile_photo_url;
+        }
+        return $photos[(string) $userId];
+    }
+
+    /** The current photo of a piece of equipment. */
+    private static function itemPicture($itemId): ?string
+    {
+        static $pictures = null;
+        $pictures ??= \App\Models\InventoryItem::withTrashed()->pluck('picture', 'id');
+        return $itemId ? ($pictures[$itemId] ?? null) : null;
+    }
+
     /** The last time each step happened on a request, with who did it. */
     private function steps(BorrowRequest $r): array
     {
         $last = [];
         foreach ($r->events as $e) {
-            $last[$e->event] = ['name' => $e->actor_name ?: null, 'at' => self::iso($e->occurred_at)];
+            $last[$e->event] = ['name' => $e->actor_name ?: null, 'at' => self::iso($e->occurred_at), 'id' => $e->actor_id ? (string) $e->actor_id : null];
         }
         // Older steps were logged without a name: fall back to the person on the request.
         $step = function (string $event, $user, $at) use ($last) {
             if (isset($last[$event])) {
-                return ['name' => $last[$event]['name'] ?? self::personName($user), 'at' => $last[$event]['at'] ?? self::iso($at)];
+                $id = $last[$event]['id'] ?? ($user?->id ? (string) $user->id : null);
+                return ['name' => $last[$event]['name'] ?? self::personName($user), 'at' => $last[$event]['at'] ?? self::iso($at), 'id' => $id, 'photo' => self::photoOf($id)];
             }
-            return $at ? ['name' => self::personName($user), 'at' => self::iso($at)] : null;
+            return $at ? ['name' => self::personName($user), 'at' => self::iso($at), 'id' => $user?->id ? (string) $user->id : null, 'photo' => $user?->profile_photo_url] : null;
         };
 
         return [
@@ -176,7 +198,9 @@ class ReportTablesController extends AnalyticsReportController
     private function requestItems(BorrowRequest $r): array
     {
         return $r->items->map(fn ($i) => [
+            'itemId' => $i->item_id ? (string) $i->item_id : null,
             'name' => $i->name,
+            'picture' => self::itemPicture($i->item_id) ?? $i->picture,
             'quantity' => (int) $i->quantity,
             'damaged' => (int) ($i->damaged_quantity ?? ($i->inspection_status === 'damaged' ? $i->quantity : 0)),
             'missing' => (int) ($i->missing_quantity ?? ($i->inspection_status === 'missing' ? $i->quantity : 0)),
@@ -186,7 +210,9 @@ class ReportTablesController extends AnalyticsReportController
     private function walkInItems(WalkInTransaction $w): array
     {
         return $w->items->map(fn ($i) => [
+            'itemId' => $i->item_id ? (string) $i->item_id : null,
             'name' => $i->name,
+            'picture' => self::itemPicture($i->item_id),
             'quantity' => (int) $i->quantity,
             'damaged' => $i->inspection_status === 'damaged' ? (int) ($i->replacement_quantity ?? $i->quantity) : 0,
             'missing' => $i->inspection_status === 'missing' ? (int) ($i->replacement_quantity ?? $i->quantity) : 0,
@@ -216,6 +242,7 @@ class ReportTablesController extends AnalyticsReportController
                 'name' => self::personName($r->student) ?? 'Unknown student',
                 'number' => $r->student?->student_number,
                 'class' => self::classLabel($r->classCode),
+                'photo' => $r->student?->profile_photo_url,
             ],
             'items' => $this->requestItems($r),
             'purpose' => $r->purpose,
@@ -250,6 +277,7 @@ class ReportTablesController extends AnalyticsReportController
                 'name' => $w->student_name ?: 'Walk-in borrower',
                 'number' => $w->student_identifier,
                 'class' => $w->class_code,
+                'photo' => self::photoOf($w->student_id),
             ],
             'items' => $this->walkInItems($w),
             'purpose' => $w->purpose,
@@ -257,7 +285,7 @@ class ReportTablesController extends AnalyticsReportController
                 'approved' => null,
                 'declined' => null,
                 'prepared' => null,
-                'handedOver' => ['name' => $desk, 'at' => self::iso($w->borrow_date ?? $w->created_at)],
+                'handedOver' => ['name' => $desk, 'at' => self::iso($w->borrow_date ?? $w->created_at), 'id' => $w->created_by ? (string) $w->created_by : null, 'photo' => $w->creator?->profile_photo_url],
                 'checked' => $w->returned_at ? ['name' => null, 'at' => self::iso($w->returned_at)] : null,
                 'cancelled' => null,
             ],
@@ -447,7 +475,7 @@ class ReportTablesController extends AnalyticsReportController
                 'studentIds' => $this->filteredStudentIds($ctx['filters']),
             ]);
             $students = User::whereIn('id', $cases->pluck('studentId')->filter()->unique())->get()->keyBy('id');
-            $classes = BorrowRequest::with('classCode')->whereIn('id', $cases->pluck('requestId')->filter()->unique())->get()->keyBy('id');
+            $classes = BorrowRequest::with(['classCode', 'instructor'])->whereIn('id', $cases->pluck('requestId')->filter()->unique())->get()->keyBy('id');
 
             $rows = $cases->map(function ($c) use ($students, $classes) {
                 $s = $students->get((int) $c['studentId']);
@@ -460,12 +488,22 @@ class ReportTablesController extends AnalyticsReportController
                         'id' => $c['studentId'],
                         'name' => self::personName($s) ?? 'Unknown student',
                         'number' => $s?->student_number,
+                        'photo' => $s?->profile_photo_url,
                         'class' => $c['requestId'] ? self::classLabel($classes->get((int) $c['requestId'])?->classCode) : null,
                     ],
+                    'instructor' => $c['requestId'] ? self::personName($classes->get((int) $c['requestId'])?->instructor) : null,
                     'type' => $c['type'],
+                    'itemId' => $c['itemId'] ?? null,
                     'itemName' => $c['itemName'],
+                    'picture' => $c['picture'] ?? null,
                     'quantity' => $c['quantity'],
                     'outstanding' => $c['outstanding'],
+                    'lost' => $c['lost'] ?? $c['quantity'],
+                    'ratio' => $c['ratio'] ?? 1,
+                    'received' => $c['received'] ?? 0,
+                    'unitPrice' => $c['unitPrice'] ?? null,
+                    'receivedValue' => isset($c['unitPrice']) ? round($c['unitPrice'] * ($c['received'] ?? 0), 2) : null,
+                    'obligationId' => $c['obligationId'] ?? null,
                     'status' => $c['status'],
                     'incidentAt' => $c['incidentAt'],
                     'dueAt' => $c['dueDate'],
@@ -484,8 +522,34 @@ class ReportTablesController extends AnalyticsReportController
             $walkIns = $this->walkInQuery($ctx['filters'])->whereBetween('borrow_date', [$ctx['start'], $ctx['end']])->get();
             $borrowedUnits = (int) ($requests->filter(fn ($r) => $r->picked_up_at)->sum(fn ($r) => $r->items->sum('quantity'))
                 + $walkIns->sum(fn ($w) => $w->items->sum('quantity')));
-            $damagedUnits = (int) $rows->where('type', 'damaged')->sum('quantity');
-            $missingUnits = (int) $rows->where('type', 'missing')->sum('quantity');
+            $damagedUnits = (int) $rows->where('type', 'damaged')->sum('lost');
+            $missingUnits = (int) $rows->where('type', 'missing')->sum('lost');
+
+            // Every ratio or price change in the period, naming who made it.
+            $caseIds = $rows->pluck('obligationId')->filter()->values();
+            $changes = !ReplacementCases::ready() || $caseIds->isEmpty() ? collect() : ReplacementObligationEvent::query()
+                ->whereIn('obligation_id', $caseIds)
+                ->whereIn('type', ['ratio', 'price'])
+                ->orderByDesc('created_at')->orderByDesc('id')
+                ->get()
+                ->map(function ($e) use ($rows) {
+                    $row = $rows->firstWhere('obligationId', (string) $e->obligation_id);
+                    return [
+                        'id' => (string) $e->id,
+                        'at' => $e->created_at?->toIso8601String(),
+                        'type' => $e->type,
+                        'actorName' => $e->actor_name,
+                        'actorRole' => $e->actor_role,
+                        'oldValue' => $e->old_value,
+                        'newValue' => $e->new_value,
+                        'note' => $e->note,
+                        'caseId' => $row['id'] ?? null,
+                        'reference' => $row['reference'] ?? null,
+                        'studentName' => $row['student']['name'] ?? null,
+                        'itemName' => $row['itemName'] ?? null,
+                    ];
+                })->values();
+            $receivedValue = (float) $rows->sum(fn ($r) => (float) ($r['receivedValue'] ?? 0));
 
             return response()->json([
                 'summary' => [
@@ -498,7 +562,11 @@ class ReportTablesController extends AnalyticsReportController
                     'damagedUnits' => $damagedUnits,
                     'missingUnits' => $missingUnits,
                     'damageRate' => $borrowedUnits ? round(($damagedUnits + $missingUnits) / $borrowedUnits * 100, 1) : 0,
+                    'receivedUnits' => (int) $rows->sum(fn ($r) => (int) ($r['received'] ?? 0)),
+                    'receivedValue' => round($receivedValue, 2),
+                    'changes' => $changes->count(),
                 ],
+                'changes' => $changes->all(),
                 'cases' => $rows->all(),
                 'topItems' => $top->all(),
             ]);
@@ -578,6 +646,7 @@ class ReportTablesController extends AnalyticsReportController
                 'id' => (string) $id,
                 'name' => self::personName($u) ?? 'Unknown student',
                 'number' => $u?->student_number,
+                'photo' => $u?->profile_photo_url,
                 'class' => $latest ? self::classLabel($latest->classCode) : null,
                 'timesBorrowed' => $mine->count() + $desk->count(),
                 'units' => (int) ($mine->sum(fn ($r) => $r->items->sum('quantity')) + $desk->sum(fn ($w) => $w->items->sum('quantity'))),
@@ -655,6 +724,7 @@ class ReportTablesController extends AnalyticsReportController
             return [
                 'id' => (string) $first->instructor_id,
                 'name' => self::personName($first->instructor) ?? 'Unknown instructor',
+                'photo' => $first->instructor?->profile_photo_url,
                 'received' => $g->count(),
                 'approved' => $g->filter(fn ($r) => $r->approved_at)->count(),
                 'declined' => $g->filter(fn ($r) => $r->rejected_at || $r->status === 'rejected')->count(),
@@ -704,6 +774,7 @@ class ReportTablesController extends AnalyticsReportController
             return [
                 'id' => (string) $u->id,
                 'name' => self::personName($u) ?? $u->email,
+                'photo' => $u->profile_photo_url,
                 'role' => $u->role,
                 'prepared' => $mine->where('event', 'ready_for_pickup')->count(),
                 'handedOver' => $mine->where('event', 'picked_up')->count(),

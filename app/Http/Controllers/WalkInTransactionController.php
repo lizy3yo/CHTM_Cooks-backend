@@ -32,6 +32,9 @@ class WalkInTransactionController extends Controller
             'dbId' => (string) $t->id,
             'studentName' => $t->student_name,
             'studentId' => $t->student_identifier ?? '',
+            // The registered borrower's account and photo (guests have neither).
+            'studentUserId' => !empty($t->student_id) ? (string) $t->student_id : null,
+            'studentPhotoUrl' => !empty($t->student_id) && $t instanceof WalkInTransaction ? $t->student?->profile_photo_url : null,
             'email' => $t->email ?? '',
             'classCode' => $t->class_code ?? '',
             'purpose' => $t->purpose ?? '',
@@ -88,7 +91,7 @@ class WalkInTransactionController extends Controller
             return response()->json(['error' => 'Forbidden'], 403);
         }
 
-        $query = WalkInTransaction::with(['items.inventoryItem', 'creator'])->orderBy('created_at', 'desc');
+        $query = WalkInTransaction::with(['items.inventoryItem', 'creator', 'student'])->orderBy('created_at', 'desc');
 
         if ($request->filled('status') && in_array($request->status, ['borrowed', 'returned', 'missing'])) {
             $query->where('status', $request->status);
@@ -239,7 +242,7 @@ class WalkInTransactionController extends Controller
             return response()->json(['error' => 'Forbidden'], 403);
         }
 
-        $walkIn = WalkInTransaction::with(['items.inventoryItem', 'creator'])->where('reference', $reference)->first();
+        $walkIn = WalkInTransaction::with(['items.inventoryItem', 'creator', 'student'])->where('reference', $reference)->first();
         if (!$walkIn) {
             return response()->json(['error' => 'Walk-in transaction not found'], 404);
         }
