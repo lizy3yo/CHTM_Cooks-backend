@@ -4,6 +4,31 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.3] - 2026-12-19
+
+### Added
+- Replacement cases for walk-ins returned damaged or missing; walk-ins
+  become `resolved` once every piece is received. Needs `php artisan
+  migrate`.
+
+### Fixed
+- Deleting no longer erases history: equipment out on loan, booked or owed
+  can't be deleted, equipment with history stays hidden on permanent
+  delete, and users and classes with records are refused.
+- Unreadable dates, `limit=0` and unknown category ids no longer return 500.
+- Renaming a category updates its equipment; restoring equipment brings its
+  deleted category back.
+- No self-deactivate or self-delete; imported accounts must change their
+  password; no duplicate or overfull classes, and only students enroll;
+  overdue reminders only when overdue; walk-in return date not before the
+  borrow date; support replies return their messages.
+
+### Security
+- Instructors see only their own classes in request notifications, the
+  inventory variance report, stock history and analytics filter labels.
+- Replayed (copied) API calls are refused; the analytics 500 no longer
+  includes the internal error message.
+
 ## [2.0.2] - 2026-12-18
 
 ### Added
