@@ -384,18 +384,18 @@ class BorrowRequestController extends Controller
         }
 
         // Created-date range (yyyy-mm-dd, inclusive), used by Processed Transactions.
-        if ($request->filled('from')) {
-            $query->where('created_at', '>=', \Carbon\Carbon::parse($request->input('from'))->startOfDay());
+        if ($from = \App\Helpers\SafeDate::parse($request->input('from'))) {
+            $query->where('created_at', '>=', $from->startOfDay());
         }
-        if ($request->filled('to')) {
-            $query->where('created_at', '<=', \Carbon\Carbon::parse($request->input('to'))->endOfDay());
+        if ($to = \App\Helpers\SafeDate::parse($request->input('to'))) {
+            $query->where('created_at', '<=', $to->endOfDay());
         }
 
         // `since` narrows this to rows the caller has not seen; `total` still
         // describes the whole visible set so the client can detect deletions.
         ['total' => $total, 'isDelta' => $isDelta] = DeltaQuery::apply($query, $request);
 
-        $limit = $request->integer('limit', 20);
+        $limit = max(1, $request->integer('limit', 20));
         $page = $request->integer('page', 1);
         $pages = max(1, ceil($total / $limit));
 
@@ -1125,6 +1125,11 @@ class BorrowRequestController extends Controller
 
         if (!$this->isStaff(auth()->user(), $req)) {
             return $this->forbidden();
+        }
+
+        // A return reminder is for equipment still out past its due time.
+        if ($req->status !== 'borrowed' || !$req->return_date || $req->return_date->gte(Carbon::now())) {
+            return response()->json(['error' => 'Only overdue requests get a return reminder.', 'code' => 'WRONG_STAGE'], 409);
         }
 
         $user = auth()->user();

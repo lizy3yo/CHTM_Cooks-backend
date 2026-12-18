@@ -64,6 +64,19 @@ class DecryptRequestAndEncryptResponse
                     return response()->json(['error' => 'Decryption failed: bad payload or key'], 400);
                 }
 
+                // Every message has a fresh random IV, so the same IV and tag
+                // twice means the same request sent again: apply it once.
+                // (The timestamp above is not covered by the encryption, so it
+                // alone cannot stop a replay.)
+                try {
+                    $seen = 'api-iv:' . hash('sha256', $data['iv'] . '|' . $data['tag']);
+                    if (!\Illuminate\Support\Facades\Cache::add($seen, 1, now()->addDay())) {
+                        return response()->json(['error' => 'This request was already received.', 'code' => 'REPLAYED'], 409);
+                    }
+                } catch (\Throwable $e) {
+                    // A cache outage must not take the API down.
+                }
+
                 $decrypted = json_decode($decryptedRaw, true);
                 if (json_last_error() !== JSON_ERROR_NONE) {
                     return response()->json(['error' => 'Decrypted content is not valid JSON'], 400);

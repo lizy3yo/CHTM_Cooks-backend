@@ -96,7 +96,7 @@ class ClassCodeController extends Controller
         }
 
         $total = $query->count();
-        $limit = $request->integer('limit', 50);
+        $limit = max(1, $request->integer('limit', 50));
         $page = $request->integer('page', 1);
         $totalPages = max(1, ceil($total / $limit));
 
@@ -215,11 +215,24 @@ class ClassCodeController extends Controller
             'semester' => 'required|in:First,Second,Summer',
             'maxEnrollment' => 'required|integer|min:1',
             'instructorIds' => 'nullable|array',
-            'instructorIds.*' => 'integer|exists:users,id'
+            'instructorIds.*' => ['integer', \Illuminate\Validation\Rule::exists('users', 'id')->where('role', 'instructor')]
+        ], [
+            'instructorIds.*.exists' => 'Only instructor accounts can teach a class.',
         ]);
 
         if ($validator->fails()) {
             return response()->json(['error' => 'Validation failed', 'details' => $validator->errors()], 400);
+        }
+
+        // One class per course, section, school year and semester (the import
+        // treats that combination as the same class).
+        $duplicate = ClassCode::where('course_code', $request->courseCode)
+            ->where('section', $request->section)
+            ->where('academic_year', $request->academicYear)
+            ->where('semester', $request->semester)
+            ->exists();
+        if ($duplicate) {
+            return response()->json(['error' => 'This class already exists for that section, school year and semester.', 'code' => 'DUPLICATE_CLASS'], 409);
         }
 
         // Generate unique class code
@@ -262,7 +275,7 @@ class ClassCodeController extends Controller
             'isActive' => 'sometimes|boolean',
             'isArchived' => 'sometimes|boolean',
             'instructorIds' => 'nullable|array',
-            'instructorIds.*' => 'integer|exists:users,id',
+            'instructorIds.*' => ['integer', \Illuminate\Validation\Rule::exists('users', 'id')->where('role', 'instructor')],
             'semester' => 'sometimes|required|in:First,Second,Summer',
             'academicYear' => 'sometimes|required|string|max:50'
         ]);
@@ -297,6 +310,15 @@ class ClassCodeController extends Controller
             return response()->json(['error' => 'Class code not found'], 404);
         }
 
+        // Deleting a class would also erase its requests (borrowed ones
+        // included), so a class with requests is archived instead.
+        if (\App\Models\BorrowRequest::where('class_code_id', $class->id)->exists()) {
+            return response()->json([
+                'error' => 'This class has requests that would be erased. Archive the class instead.',
+                'code' => 'HAS_REQUESTS',
+            ], 409);
+        }
+
         $class->delete();
 
         return response()->json([
@@ -314,11 +336,23 @@ class ClassCodeController extends Controller
 
         $validator = Validator::make($request->all(), [
             'studentIds' => 'required|array',
-            'studentIds.*' => 'exists:users,id'
+            'studentIds.*' => [\Illuminate\Validation\Rule::exists('users', 'id')->where('role', 'student')]
+        ], [
+            'studentIds.*.exists' => 'Only student accounts can be enrolled.',
         ]);
 
         if ($validator->fails()) {
-            return response()->json(['error' => 'Validation failed', 'details' => $validator->errors()], 400);
+            return response()->json(['error' => $validator->errors()->first() ?: 'Validation failed', 'details' => $validator->errors()], 400);
+        }
+
+        // The class maximum holds for new students.
+        $current = $class->students()->pluck('users.id')->map(fn ($v) => (string) $v)->all();
+        $adding = collect($request->studentIds)->map(fn ($v) => (string) $v)->unique()->diff($current)->count();
+        if ($adding > 0 && $class->max_enrollment && count($current) + $adding > (int) $class->max_enrollment) {
+            return response()->json([
+                'error' => 'This class is full (' . (int) $class->max_enrollment . ' students). Raise the maximum to enroll more.',
+                'code' => 'CLASS_FULL',
+            ], 409);
         }
 
         // Attach unique student IDs

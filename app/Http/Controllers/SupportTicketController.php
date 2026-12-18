@@ -164,6 +164,9 @@ class SupportTicketController extends Controller
             $ticket->save();
         }
 
+        // Messages were loaded before the reply was saved.
+        $ticket->load('messages');
+
         return response()->json($this->transformTicket($ticket));
     }
 

@@ -7,9 +7,11 @@ use App\Models\WalkInTransaction;
 use App\Models\WalkInTransactionItem;
 use App\Models\InventoryItem;
 use App\Services\AvailabilityService;
+use App\Services\ReplacementCases;
 use App\Services\StockLedger;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Carbon\Carbon;
 use DB;
 
@@ -88,6 +90,13 @@ class WalkInTransactionController extends Controller
         return $query;
     }
 
+    /** False until the walk-in replacement cases migration has run. */
+    private static function tracksCases(): bool
+    {
+        static $ready = null;
+        return $ready ??= Schema::hasColumn('replacement_obligations', 'walk_in_transaction_id');
+    }
+
     private function generateReference(): string
     {
         do {
@@ -108,7 +117,7 @@ class WalkInTransactionController extends Controller
 
         $query = self::scopeForViewer(WalkInTransaction::with(['items.inventoryItem', 'creator', 'student'])->orderBy('created_at', 'desc'), $user);
 
-        if ($request->filled('status') && in_array($request->status, ['borrowed', 'returned', 'missing'])) {
+        if ($request->filled('status') && in_array($request->status, ['borrowed', 'returned', 'missing', 'resolved'])) {
             $query->where('status', $request->status);
         }
         if ($request->filled('search')) {
@@ -149,7 +158,7 @@ class WalkInTransactionController extends Controller
             'purpose' => 'nullable|string',
             'usageLocation' => 'nullable|in:school,outdoor',
             'borrowDate' => 'nullable|date',
-            'returnDate' => 'required|date',
+            'returnDate' => 'required|date|after_or_equal:' . ($request->filled('borrowDate') ? 'borrowDate' : 'today'),
             'items' => 'required|array|min:1',
             'items.*.itemId' => 'nullable',
             'items.*.name' => 'required|string|max:255',
@@ -331,6 +340,29 @@ class WalkInTransactionController extends Controller
                                 'sourceLabel' => $walkIn->reference,
                                 'user' => $user,
                             ]);
+                        }
+
+                        // Damaged or missing pieces are owed back, like on a
+                        // request: one replacement case per line.
+                        if ($affected > 0 && self::tracksCases()) {
+                            ReplacementCases::open([
+                                'walk_in_transaction_id' => $walkIn->id,
+                                'student_id' => $walkIn->student_id,
+                                'borrower_name' => $walkIn->student_name,
+                                'item_id' => $item->item_id,
+                                'item_name' => $item->name,
+                                'item_category' => $item->category,
+                                'quantity' => $affected,
+                                'type' => $status,
+                                'status' => 'pending',
+                                'amount' => $affected,
+                                'amount_paid' => 0,
+                                'resolution_type' => 'replacement',
+                                'incident_date' => Carbon::now(),
+                                'incident_notes' => ($match['notes'] ?? null) ?: 'Damaged or missing when the walk-in came back.',
+                                'due_date' => !empty($match['dueDate']) ? Carbon::parse($match['dueDate']) : Carbon::now()->addDays(7),
+                                'created_by' => $user->id,
+                            ], $user);
                         }
                     }
                 }

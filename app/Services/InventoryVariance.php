@@ -302,8 +302,8 @@ class InventoryVariance
                     'category' => $category($ob->item_id, $ob->item_category),
                     'quantity' => $given - $owed,
                     'date' => ($ob->resolution_date ?? $ob->updated_at)->toIso8601String(),
-                    'person' => self::fullName($ob->student, 'Unknown Student'),
-                    'reference' => self::requestCode($ob->borrow_request_id),
+                    'person' => $ob->borrowerName(),
+                    'reference' => $ob->sourceCode() ?? '',
                     'reason' => "Returned {$given} for {$owed} {$ob->type}",
                 ];
             }
@@ -481,8 +481,8 @@ class InventoryVariance
                 'category' => $category($ob->item_id, $ob->item_category),
                 'quantity' => $balance,
                 'date' => $ob->incident_date->toIso8601String(),
-                'person' => self::fullName($ob->student, 'Unknown Student'),
-                'reference' => self::requestCode($ob->borrow_request_id),
+                'person' => $ob->borrowerName(),
+                'reference' => $ob->sourceCode() ?? '',
                 'requestId' => (string) $ob->borrow_request_id,
                 'reason' => $remarks[$ob->borrow_request_id . ':' . $ob->item_id]->inspection_remarks
                     ?? self::lastRemark($ob->incident_notes),

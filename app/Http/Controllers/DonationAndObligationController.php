@@ -106,7 +106,7 @@ class DonationAndObligationController extends Controller
         }
 
         $total = $query->count();
-        $limit = $request->integer('limit', 50);
+        $limit = max(1, $request->integer('limit', 50));
         $page = $request->integer('page', 1);
         $pages = max(1, ceil($total / $limit));
 
@@ -157,7 +157,7 @@ class DonationAndObligationController extends Controller
             // Required if new_item
             'itemName' => 'required_if:inventoryAction,new_item|string|max:255',
             'category' => 'required_if:inventoryAction,new_item|string',
-            'categoryId' => 'nullable|integer',
+            'categoryId' => 'nullable|integer|exists:inventory_categories,id',
             'specification' => 'nullable|string',
             'toolsOrEquipment' => 'nullable|string',
             'picture' => 'nullable|string',
@@ -815,19 +815,24 @@ class DonationAndObligationController extends Controller
         $balance = max(0, $ob->amount - $ob->amount_paid);
         $price = $ob->unit_price !== null ? (float) $ob->unit_price : null;
         $req = $context['requests'][(int) $ob->borrow_request_id] ?? null;
+        $walkIn = $ob->isWalkIn() ? ($context['walkIns'][(int) $ob->walk_in_transaction_id] ?? null) : null;
         $events = $ob->relationLoaded('events') ? $ob->events : collect();
         $pings = $events->where('type', 'ping');
 
         return [
             'id' => (string) $ob->id,
-            'borrowRequestId' => (string) $ob->borrow_request_id,
-            'requestCode' => 'REQ-' . strtoupper(substr((string) $ob->borrow_request_id, -6)),
-            'studentId' => (string) $ob->student_id,
-            'studentName' => $student ? $student->first_name . ' ' . $student->last_name : 'Unknown Student',
-            'studentEmail' => $student ? $student->email : '',
-            'studentNumber' => $student?->student_number,
+            // A walk-in case has no request: it names the walk-in instead.
+            'source' => $ob->isWalkIn() ? 'walk_in' : 'request',
+            'borrowRequestId' => $ob->borrow_request_id ? (string) $ob->borrow_request_id : null,
+            'walkInId' => $ob->walk_in_transaction_id ? (string) $ob->walk_in_transaction_id : null,
+            'requestCode' => $ob->isWalkIn() ? ($walkIn?->reference ?? 'Walk-in') : 'REQ-' . strtoupper(substr((string) $ob->borrow_request_id, -6)),
+            // Null for a walk-in guest with no account.
+            'studentId' => $ob->student_id ? (string) $ob->student_id : null,
+            'studentName' => $ob->borrowerName(),
+            'studentEmail' => $student ? $student->email : ($walkIn?->email ?? ''),
+            'studentNumber' => $student?->student_number ?? $walkIn?->student_identifier,
             'studentProfilePhotoUrl' => $student ? $student->profile_photo_url : null,
-            'className' => $req?->classCode ? (trim("{$req->classCode->course_code} - {$req->classCode->section}", ' -') ?: $req->classCode->code) : null,
+            'className' => $req?->classCode ? (trim("{$req->classCode->course_code} - {$req->classCode->section}", ' -') ?: $req->classCode->code) : ($walkIn?->class_code ?: null),
             'classTitle' => $req?->classCode?->course_name ?? null,
             'instructorName' => $req?->instructor ? trim("{$req->instructor->first_name} {$req->instructor->last_name}") : null,
             'itemId' => (string) $ob->item_id,
@@ -883,6 +888,8 @@ class DonationAndObligationController extends Controller
             'requests' => BorrowRequest::with(['classCode', 'instructor'])
                 ->whereIn('id', $obligations->pluck('borrow_request_id')->filter()->unique())
                 ->get()->keyBy('id')->all(),
+            'walkIns' => \App\Models\WalkInTransaction::whereIn('id', $obligations->pluck('walk_in_transaction_id')->filter()->unique())
+                ->get(['id', 'reference', 'email', 'student_identifier', 'class_code'])->keyBy('id')->all(),
             'pictures' => $items->map(fn ($i) => $i->picture)->all(),
             'specs' => $items->map(fn ($i) => $i->specification)->all(),
         ];
@@ -904,7 +911,7 @@ class DonationAndObligationController extends Controller
             $query->where('student_id', $user->id);
         } else {
             if ($user->role === 'instructor') {
-                $query->whereIn('borrow_request_id', ReplacementCases::instructorRequestIds($user));
+                ReplacementCases::scopeForInstructor($query, $user);
             }
             if ($request->filled('studentId')) {
                 $query->where('student_id', $request->studentId);
@@ -919,7 +926,7 @@ class DonationAndObligationController extends Controller
         }
 
         $total = $query->count();
-        $limit = $request->integer('limit', 50);
+        $limit = max(1, $request->integer('limit', 50));
         $page = $request->integer('page', 1);
         $pages = max(1, ceil($total / $limit));
 
@@ -1019,6 +1026,7 @@ class DonationAndObligationController extends Controller
         });
         if ($ob->status === 'replaced') {
             $this->reconcileRequest($ob->borrow_request_id);
+            $this->reconcileWalkIn($ob->walk_in_transaction_id);
         }
         BorrowRequest::whereKey($ob->borrow_request_id)->first()?->touch();
 
@@ -1067,6 +1075,11 @@ class DonationAndObligationController extends Controller
         ]);
         if ($validator->fails()) {
             return response()->json(['error' => 'Write a short message for the student.'], 400);
+        }
+
+        // A walk-in guest has no account to notify.
+        if (!$ob->student_id) {
+            return response()->json(['error' => 'This borrower has no account to ping. Contact them directly.'], 409);
         }
 
         $message = trim($request->message);
@@ -1164,7 +1177,7 @@ class DonationAndObligationController extends Controller
                         . ($reference ? " · {$reference}" : ''),
                     'sourceType' => 'replacement',
                     'sourceId' => $ob->id,
-                    'sourceLabel' => $ob->borrow_request_id ? 'REQ-' . strtoupper(substr((string) $ob->borrow_request_id, -6)) : null,
+                    'sourceLabel' => $ob->sourceCode(),
                 ]);
             }
         }
@@ -1173,6 +1186,7 @@ class DonationAndObligationController extends Controller
 
         // Reconcile borrow request status
         $this->reconcileRequest($ob->borrow_request_id);
+        $this->reconcileWalkIn($ob->walk_in_transaction_id);
 
         return response()->json([
             'success' => true,
@@ -1200,7 +1214,9 @@ class DonationAndObligationController extends Controller
         $ids = BorrowRequest::where('status', 'missing')
             ->whereNotIn(
                 'id',
-                ReplacementObligation::where('status', 'pending')->select('borrow_request_id')
+                // Walk-in cases have no request; a NULL here would make
+                // NOT IN match nothing at all.
+                ReplacementObligation::where('status', 'pending')->whereNotNull('borrow_request_id')->select('borrow_request_id')
             )
             ->pluck('id');
 
@@ -1213,8 +1229,21 @@ class DonationAndObligationController extends Controller
         return response()->json(['reconciled' => $reconciled]);
     }
 
+    /** A walk-in whose cases are all settled reads Resolved, like a request. */
+    private function reconcileWalkIn($walkInId): bool
+    {
+        if (!$walkInId) return false;
+        $walkIn = \App\Models\WalkInTransaction::find($walkInId);
+        if (!$walkIn || $walkIn->status !== 'missing') return false;
+        if (ReplacementObligation::where('walk_in_transaction_id', $walkInId)->where('status', 'pending')->exists()) return false;
+        $walkIn->status = 'resolved';
+        $walkIn->save();
+        return true;
+    }
+
     private function reconcileRequest($borrowRequestId)
     {
+        if (!$borrowRequestId) return false;
         $req = BorrowRequest::find($borrowRequestId);
         if (!$req) return false;
 

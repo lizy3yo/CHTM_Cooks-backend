@@ -250,9 +250,16 @@ class NotificationService
             ];
         }
 
-        // Notify instructors
+        // Notify the request's instructors only: the one it was routed to and
+        // anyone who teaches its class (not every instructor in the lab).
         if (in_array($event, ['submitted', 'cancelled', 'appealed'])) {
-            $instructors = User::where('role', 'instructor')->where('is_active', true)->get();
+            $classInstructors = $request->class_code_id
+                ? \Illuminate\Support\Facades\DB::table('class_code_instructor')->where('class_code_id', $request->class_code_id)->pluck('user_id')->all()
+                : [];
+            $ids = array_filter(array_merge([$request->instructor_id], $classInstructors));
+            $instructors = $ids
+                ? User::where('role', 'instructor')->where('is_active', true)->whereIn('id', $ids)->get()
+                : collect();
             foreach ($instructors as $inst) {
                 $recipients[$inst->id] = [
                     'user' => $inst,

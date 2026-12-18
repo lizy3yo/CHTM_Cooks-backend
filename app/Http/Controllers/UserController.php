@@ -119,7 +119,7 @@ class UserController extends Controller
         }
 
         $total = $query->count();
-        $limit = $request->integer('limit', 50);
+        $limit = max(1, $request->integer('limit', 50));
         $page = $request->integer('page', 1);
         $totalPages = max(1, ceil($total / $limit));
 
@@ -219,6 +219,13 @@ class UserController extends Controller
             return response()->json(['error' => 'Validation failed', 'details' => $validator->errors()], 400);
         }
 
+        // Nobody locks themselves out: no turning off or demoting your own account.
+        if ((string) $u->id === (string) auth()->id()) {
+            if (($request->has('isActive') && !$request->boolean('isActive')) || ($request->has('role') && $request->role !== $u->role)) {
+                return response()->json(['error' => 'You cannot turn off or change the role of your own account.', 'code' => 'SELF_CHANGE'], 409);
+            }
+        }
+
         $updateData = [];
         if ($request->has('middleName')) $updateData['middle_name'] = $request->middleName;
         if ($request->has('studentNumber')) $updateData['student_number'] = $request->studentNumber ?: null;
@@ -250,12 +257,54 @@ class UserController extends Controller
             return response()->json(['error' => 'User not found'], 404);
         }
 
+        if ((string) $u->id === (string) auth()->id()) {
+            return response()->json(['error' => 'You cannot delete your own account.', 'code' => 'SELF_DELETE'], 409);
+        }
+
+        // Deleting an account would also erase what it is linked to (requests,
+        // replacement cases, equipment it added, history), so an account with
+        // records is turned off instead.
+        if ($this->hasRecords((int) $u->id)) {
+            return response()->json([
+                'error' => 'This account has requests, equipment or history that would be erased. Turn the account off instead.',
+                'code' => 'HAS_RECORDS',
+            ], 409);
+        }
+
         $u->delete();
 
         return response()->json([
             'success' => true,
             'message' => 'User deleted successfully'
         ]);
+    }
+
+    /** True when deleting the user would cascade away records worth keeping. */
+    private function hasRecords(int $userId): bool
+    {
+        $links = [
+            'borrow_requests' => ['student_id', 'instructor_id', 'created_by'],
+            'replacement_obligations' => ['student_id', 'created_by'],
+            'inventory_items' => ['created_by'],
+            'inventory_categories' => ['created_by'],
+            'donations' => ['created_by'],
+            'walk_in_transactions' => ['created_by', 'student_id'],
+            'deleted_inventory_items' => ['deleted_by'],
+            'deleted_inventory_categories' => ['deleted_by'],
+            'inventory_history' => ['user_id'],
+            'support_tickets' => ['student_id'],
+            'support_ticket_messages' => ['sender_id'],
+        ];
+        foreach ($links as $table => $columns) {
+            if (!\Illuminate\Support\Facades\Schema::hasTable($table)) continue;
+            foreach ($columns as $column) {
+                if (\Illuminate\Support\Facades\Schema::hasColumn($table, $column)
+                    && \Illuminate\Support\Facades\DB::table($table)->where($column, $userId)->exists()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public function stream()
