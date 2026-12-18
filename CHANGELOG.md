@@ -4,6 +4,22 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.2] - 2026-12-18
+
+### Added
+- Donation report rows include `picture`, the equipment's photo.
+
+### Security
+- Role scoping tightened (instructors see only their classes' students,
+  custodians see no admins, students see no classmates); donations and
+  reconcile are staff only.
+- Rate limits and lockouts keyed on the real client IP; refresh tokens
+  rotate; password reset and change sign out other sessions; reset tokens
+  stored hashed.
+- Uploads and image URLs limited to our Cloudinary folders; CSV exports
+  escape formulas; JWT secrets must be 32+ bytes. Needs `php artisan
+  migrate` and `BFF_SHARED_SECRET` on both servers.
+
 ## [2.0.1] - 2026-12-17
 
 ### Added
