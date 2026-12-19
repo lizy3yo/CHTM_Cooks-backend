@@ -953,18 +953,17 @@ class SystemAccountsAndOpsTest extends TestCase
         ], $over);
     }
 
-    public function test_walk_ins_are_recorded_by_custodian_instructor_and_superadmin(): void
+    public function test_walk_ins_are_recorded_by_custodian_instructor_admin_and_superadmin(): void
     {
-        foreach ([$this->custodian, $this->instructor, $this->superadmin] as $as) {
+        foreach ([$this->custodian, $this->instructor, $this->admin, $this->superadmin] as $as) {
             $ref = $this->decrypt($this->send('POST', '/api/walk-in-transactions', $this->walkInBody(), $as)->assertStatus(201))['id'];
             $refs = array_column($this->read('/api/walk-in-transactions', $as)['walkIns'], 'id');
             $this->assertContains($ref, $refs);
         }
-        $this->assertSame(7, (int) DB::table('inventory_items')->where('id', $this->itemId)->value('quantity'));
+        $this->assertSame(6, (int) DB::table('inventory_items')->where('id', $this->itemId)->value('quantity'));
 
-        // ROLE RULE: admin is view-only on walk-ins (WalkInTransactionController.php:24, MANAGE_ROLES).
-        $this->send('POST', '/api/walk-in-transactions', $this->walkInBody(), $this->admin)->assertStatus(403);
-        $this->assertCount(3, $this->read('/api/walk-in-transactions', $this->admin)['walkIns']);
+        // Admins record walk-ins and see every one of them.
+        $this->assertCount(4, $this->read('/api/walk-in-transactions', $this->admin)['walkIns']);
 
         $this->send('POST', '/api/walk-in-transactions', $this->walkInBody(), $this->studentA)->assertStatus(403);
         $this->getJson('/api/walk-in-transactions', $this->auth($this->studentA))->assertStatus(403);
@@ -999,7 +998,6 @@ class SystemAccountsAndOpsTest extends TestCase
         $back = ['items' => [['itemId' => (string) $this->itemId, 'inspectionStatus' => 'good']]];
 
         $this->send('POST', "/api/walk-in-transactions/{$ref}/return", $back, $this->studentA)->assertStatus(403);
-        $this->send('POST', "/api/walk-in-transactions/{$ref}/return", $back, $this->admin)->assertStatus(403); // ROLE RULE: admin view-only
         $this->send('POST', "/api/walk-in-transactions/{$ref}/return", $back, $this->instructor)->assertStatus(404); // not their class
         $this->send('POST', "/api/walk-in-transactions/{$ref}/return", ['items' => [['itemId' => (string) $this->itemId, 'inspectionStatus' => 'lost']]], $this->custodian)->assertStatus(400);
         $this->assertSame('borrowed', DB::table('walk_in_transactions')->where('reference', $ref)->value('status'));
@@ -1009,6 +1007,13 @@ class SystemAccountsAndOpsTest extends TestCase
         $this->assertSame('returned', $row['status']);
         $this->send('POST', "/api/walk-in-transactions/{$ref}/return", $back, $this->custodian)->assertStatus(409);
         $this->send('POST', '/api/walk-in-transactions/W-NOPE00/return', $back, $this->custodian)->assertStatus(404);
+
+        // Admins return any class's walk-in, and the equipment goes back.
+        $before = (int) DB::table('inventory_items')->where('id', $this->itemId)->value('quantity');
+        $ref2 = $this->decrypt($this->send('POST', '/api/walk-in-transactions', $this->walkInBody(['classCode' => 'CK-201']), $this->custodian)->assertStatus(201))['id'];
+        $this->send('POST', "/api/walk-in-transactions/{$ref2}/return", $back, $this->admin)->assertStatus(200);
+        $this->assertSame('returned', DB::table('walk_in_transactions')->where('reference', $ref2)->value('status'));
+        $this->assertSame($before, (int) DB::table('inventory_items')->where('id', $this->itemId)->value('quantity'));
     }
 
     // ── support tickets ─────────────────────────────────────────────────────
