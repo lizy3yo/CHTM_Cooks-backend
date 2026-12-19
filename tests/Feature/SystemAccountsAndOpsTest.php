@@ -765,20 +765,24 @@ class SystemAccountsAndOpsTest extends TestCase
         $this->assertSame('rejected', $c->fresh()->status);
     }
 
-    public function test_admin_cannot_approve_decline_or_cancel_requests(): void
+    public function test_admin_may_approve_and_decline_any_class_but_not_cancel(): void
     {
-        // ROLE RULE: canReview/canCancel (BorrowRequestController.php:272-280) allow only the class's
-        // instructor or the superadmin (and the owner for cancel). Admin gets 403, which differs from
-        // "admin can do everything except superadmin-only actions". Pinned here as current behaviour.
-        $req = $this->request($this->studentA, $this->classA, 'pending_instructor');
-        $this->send('POST', "/api/borrow-requests/{$req->id}/approve", [], $this->admin)->assertStatus(403);
-        $this->send('POST', "/api/borrow-requests/{$req->id}/reject", ['reason' => 'No'], $this->admin)->assertStatus(403);
-        $this->send('DELETE', "/api/borrow-requests/{$req->id}", [], $this->admin)->assertStatus(403);
-        $this->assertSame('pending_instructor', $req->fresh()->status);
-        // Custodians may not decide either.
-        $this->send('POST', "/api/borrow-requests/{$req->id}/approve", [], $this->custodian)->assertStatus(403);
-        // Admin can still read it.
-        $this->getJson("/api/borrow-requests/{$req->id}", $this->auth($this->admin))->assertStatus(200);
+        // Admins approve and decline requests from every class, like the superadmin.
+        $a = $this->request($this->studentA, $this->classA, 'pending_instructor');
+        $this->send('DELETE', "/api/borrow-requests/{$a->id}", [], $this->admin)->assertStatus(403);
+        $this->send('POST', "/api/borrow-requests/{$a->id}/approve", [], $this->admin)->assertStatus(200);
+        $this->assertSame('approved_instructor', $this->read("/api/borrow-requests/{$a->id}", $this->studentA)['status']);
+
+        $c = $this->request($this->studentC, $this->classB, 'pending_instructor');
+        $this->send('POST', "/api/borrow-requests/{$c->id}/reject", ['reason' => 'Lab closed'], $this->admin)->assertStatus(200);
+        $this->assertSame('rejected', $c->fresh()->status);
+        $this->assertSame('Lab closed', $c->fresh()->reject_reason);
+
+        // Custodians still may not decide.
+        $b = $this->request($this->studentA, $this->classA, 'pending_instructor');
+        $this->send('POST', "/api/borrow-requests/{$b->id}/approve", [], $this->custodian)->assertStatus(403);
+        $this->send('POST', "/api/borrow-requests/{$b->id}/reject", ['reason' => 'No'], $this->custodian)->assertStatus(403);
+        $this->assertSame('pending_instructor', $b->fresh()->status);
     }
 
     public function test_only_storeroom_roles_release_hand_over_inspect_and_mark_missing(): void

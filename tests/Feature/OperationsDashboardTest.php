@@ -171,13 +171,13 @@ class OperationsDashboardTest extends TestCase
 
     // ── Action authorization ────────────────────────────────────────────────
 
-    public function test_only_the_responsible_instructor_or_superadmin_can_approve(): void
+    public function test_only_the_responsible_instructor_admin_or_superadmin_can_approve(): void
     {
         $instructor = $this->user('instructor');
         $req = $this->request('pending_instructor', ['instructor_id' => $instructor->id, 'borrow_date' => null]);
 
         foreach (['student' => $this->student, 'custodian' => $this->user('custodian'),
-                  'admin' => $this->user('admin'), 'other instructor' => $this->user('instructor')] as $who => $user) {
+                  'other instructor' => $this->user('instructor')] as $who => $user) {
             $this->postJson("/api/borrow-requests/{$req->id}/approve", $this->encrypt([]), $this->auth($user))
                 ->assertStatus(403, "{$who} should not be able to approve");
         }
@@ -186,6 +186,12 @@ class OperationsDashboardTest extends TestCase
         $this->postJson("/api/borrow-requests/{$req->id}/approve", $this->encrypt([]), $this->auth($instructor))
             ->assertStatus(200);
         $this->assertSame('approved_instructor', $req->fresh()->status);
+
+        // An admin may approve any class's request.
+        $other = $this->request('pending_instructor', ['instructor_id' => $this->user('instructor')->id, 'borrow_date' => null]);
+        $this->postJson("/api/borrow-requests/{$other->id}/approve", $this->encrypt([]), $this->auth($this->user('admin')))
+            ->assertStatus(200);
+        $this->assertSame('approved_instructor', $other->fresh()->status);
     }
 
     public function test_class_instructor_can_reject(): void

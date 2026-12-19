@@ -268,10 +268,10 @@ class BorrowRequestController extends Controller
         return $this->isStaff($user, $req);
     }
 
-    /** Approving or declining is the instructor's decision; superadmin may override. */
+    /** Approving or declining: the class's instructor, or an admin or superadmin for any class. */
     private function canReview($user, BorrowRequest $req): bool
     {
-        return $user->role === 'superadmin' || $this->isResponsibleInstructor($user, $req);
+        return in_array($user->role, ['superadmin', 'admin'], true) || $this->isResponsibleInstructor($user, $req);
     }
 
     private function canCancel($user, BorrowRequest $req): bool
