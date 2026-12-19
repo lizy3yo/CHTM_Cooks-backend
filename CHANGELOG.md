@@ -4,6 +4,18 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.5] - 2026-12-19
+
+### Added
+- Admins may record walk-ins and process walk-in returns for any class.
+- `walk_in_transactions.returned_by` saves who processed each return;
+  walk-in responses include `recordedByRole`, `returnedBy` and
+  `returnedByRole`. Needs `php artisan migrate`.
+
+### Changed
+- Accounts that processed walk-in returns can't be deleted, so the
+  record of who did it is kept.
+
 ## [2.0.4] - 2026-12-19
 
 ### Changed
