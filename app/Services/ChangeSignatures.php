@@ -195,8 +195,8 @@ class ChangeSignatures
     {
         $query = SupportTicket::query();
 
-        // Tickets are between their owner and the superadmin.
-        if (!$user || $user->role !== 'superadmin') {
+        // Tickets are between their owner and the support desk.
+        if (!\App\Http\Controllers\SupportTicketController::isDesk($user)) {
             $query->where('student_id', $user?->id ?? 0);
         }
 

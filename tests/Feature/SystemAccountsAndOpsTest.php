@@ -1089,13 +1089,33 @@ class SystemAccountsAndOpsTest extends TestCase
         $this->assertSame(['First', 'Second'], array_column($res['messages'], 'body'));
     }
 
-    public function test_admin_does_not_see_the_support_inbox(): void
+    public function test_admin_answers_the_support_inbox_like_the_superadmin(): void
     {
-        // ROLE RULE: tickets are between the owner and the superadmin only
-        // (SupportTicketController.php:58 and :126). Admin sees and answers none of them.
-        $id = $this->decrypt($this->send('POST', '/api/support', ['subject' => 'S', 'message' => 'M'], $this->studentA)->assertStatus(201))['id'];
-        $this->assertSame([], $this->read('/api/support', $this->admin)['tickets']);
-        $this->send('PATCH', '/api/support', ['ticketId' => $id, 'message' => 'Admin here'], $this->admin)->assertStatus(403);
+        // The support desk is the superadmin and admins: both see every ticket.
+        $a = $this->decrypt($this->send('POST', '/api/support', ['subject' => 'Student asks', 'message' => 'M'], $this->studentA)->assertStatus(201))['id'];
+        $b = $this->decrypt($this->send('POST', '/api/support', ['subject' => 'Instructor asks', 'message' => 'M'], $this->instructor)->assertStatus(201))['id'];
+        $subjects = array_column($this->read('/api/support', $this->admin)['tickets'], 'subject');
+        $this->assertEqualsCanonicalizing(['Student asks', 'Instructor asks'], $subjects);
+
+        // An admin's reply lands on the desk side under the admin's own name,
+        // marks the ticket read for the desk and unread for the student.
+        $res = $this->decrypt($this->send('PATCH', '/api/support', ['ticketId' => $a, 'message' => 'Admin here', 'status' => 'in_progress', 'markRead' => true], $this->admin)->assertStatus(200));
+        $last = end($res['messages']);
+        $this->assertSame('superadmin', $last['sender']);
+        $this->assertSame((string) $this->admin->id, $last['senderId']);
+        $this->assertSame(trim($this->admin->first_name . ' ' . $this->admin->last_name), trim($last['senderName']));
+        $this->assertSame('in_progress', $res['status']);
+        $this->assertSame(0, $res['unreadBySuperadmin']);
+        $this->assertSame(1, $res['unreadByStudent']);
+
+        // The student sees the admin's reply; another student still sees nothing.
+        $mine = $this->read('/api/support', $this->studentA)['tickets'];
+        $this->assertSame(['Admin here'], array_slice(array_column($mine[0]['messages'], 'body'), -1));
+        $this->assertSame([], $this->read('/api/support', $this->studentC)['tickets']);
+        $this->send('PATCH', '/api/support', ['ticketId' => $a, 'message' => 'Not mine'], $this->studentC)->assertStatus(403);
+
+        // Custodians are not on the desk.
+        $this->send('PATCH', '/api/support', ['ticketId' => $b, 'message' => 'Custodian here'], $this->custodian)->assertStatus(403);
     }
 
     // ── notifications ───────────────────────────────────────────────────────

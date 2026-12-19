@@ -17,6 +17,14 @@ use App\Services\StreamService;
 
 class SupportTicketController extends Controller
 {
+    /** The support desk answers every ticket: the superadmin and admins. */
+    public const DESK_ROLES = ['superadmin', 'admin'];
+
+    public static function isDesk($user): bool
+    {
+        return $user && in_array($user->role, self::DESK_ROLES, true);
+    }
+
     /**
      * @param \App\Models\SupportTicket|\stdClass $ticket
      * @return array
@@ -54,8 +62,8 @@ class SupportTicketController extends Controller
         $user = auth()->user();
         $query = SupportTicket::query()->with(['student', 'messages']);
 
-        // Scope by user
-        if ($user->role !== 'superadmin') {
+        // The desk sees every ticket; everyone else sees their own.
+        if (!self::isDesk($user)) {
             $query->where('student_id', $user->id);
         }
 
@@ -119,16 +127,20 @@ class SupportTicketController extends Controller
         $user = auth()->user();
         $now = Carbon::now();
 
-        // A ticket is between its owner and the superadmin.
+        // A ticket is between its owner and the support desk (superadmin
+        // and admins). A desk member's reply is stored on the desk side
+        // (sender 'superadmin') under their own name.
         if (!$ticket) {
             return response()->json(['error' => 'Ticket not found'], 404);
         }
-        if ($user->role !== 'superadmin' && (string) $ticket->student_id !== (string) $user->id) {
+        $owner = (string) $ticket->student_id === (string) $user->id;
+        if (!self::isDesk($user) && !$owner) {
             return response()->json(['error' => 'Forbidden'], 403);
         }
+        $asDesk = self::isDesk($user) && !$owner;
 
         if ($request->boolean('markRead', false)) {
-            if ($user->role === 'superadmin') {
+            if ($asDesk || $user->role === 'superadmin') {
                 $ticket->unread_by_superadmin = 0;
             } else {
                 $ticket->unread_by_student = 0;
@@ -142,9 +154,10 @@ class SupportTicketController extends Controller
         }
 
         if ($request->filled('message')) {
+            $deskSide = $asDesk || $user->role === 'superadmin';
             SupportTicketMessage::create([
                 'support_ticket_id' => $ticket->id,
-                'sender' => $user->role === 'superadmin' ? 'superadmin' : 'student',
+                'sender' => $deskSide ? 'superadmin' : 'student',
                 'sender_id' => $user->id,
                 'sender_name' => $user->first_name . ' ' . $user->last_name,
                 'body' => $request->message,
@@ -152,7 +165,7 @@ class SupportTicketController extends Controller
             ]);
 
             $ticket->last_message_at = $now;
-            if ($user->role === 'superadmin') {
+            if ($deskSide) {
                 $ticket->unread_by_student += 1;
             } else {
                 $ticket->unread_by_superadmin += 1;
@@ -183,11 +196,11 @@ class SupportTicketController extends Controller
         $ticket = SupportTicket::with(['student', 'messages'])->find($request->ticketId);
         $user = auth()->user();
 
-        // Same rule as updateTicket: only the owner or the superadmin.
+        // Same rule as updateTicket: only the owner or the support desk.
         if (!$ticket) {
             return response()->json(['error' => 'Ticket not found'], 404);
         }
-        if (!$user || ($user->role !== 'superadmin' && (string) $ticket->student_id !== (string) $user->id)) {
+        if (!$user || (!self::isDesk($user) && (string) $ticket->student_id !== (string) $user->id)) {
             return response()->json(['error' => 'Forbidden'], 403);
         }
 
