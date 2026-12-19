@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Helpers\ClientIp;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -31,6 +32,11 @@ class DecryptRequestAndEncryptResponse
         if (!$request->isMethodSafe()) {
             $contentType = $request->header('Content-Type') ?? '';
             if (str_starts_with(strtolower($contentType), 'multipart/')) {
+                // Not encrypted, so once a BFF secret is configured only the
+                // BFF (proving itself with that secret) may send one.
+                if (ClientIp::bffSecretConfigured() && !ClientIp::isFromBff($request)) {
+                    return response()->json(['error' => 'Unauthorized request'], 401);
+                }
                 return $next($request);
             }
 
@@ -56,6 +62,19 @@ class DecryptRequestAndEncryptResponse
                 $decryptedRaw = openssl_decrypt($ciphertext, 'aes-256-gcm', $keyBytes, OPENSSL_RAW_DATA, $iv, $tag);
                 if ($decryptedRaw === false) {
                     return response()->json(['error' => 'Decryption failed: bad payload or key'], 400);
+                }
+
+                // Every message has a fresh random IV, so the same IV and tag
+                // twice means the same request sent again: apply it once.
+                // (The timestamp above is not covered by the encryption, so it
+                // alone cannot stop a replay.)
+                try {
+                    $seen = 'api-iv:' . hash('sha256', $data['iv'] . '|' . $data['tag']);
+                    if (!\Illuminate\Support\Facades\Cache::add($seen, 1, now()->addDay())) {
+                        return response()->json(['error' => 'This request was already received.', 'code' => 'REPLAYED'], 409);
+                    }
+                } catch (\Throwable $e) {
+                    // A cache outage must not take the API down.
                 }
 
                 $decrypted = json_decode($decryptedRaw, true);

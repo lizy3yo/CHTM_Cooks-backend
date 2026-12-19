@@ -2,8 +2,7 @@
 
 namespace App\Http\Controllers;
 
-use App\Helpers\JwtHelper;
-use App\Models\User;
+use App\Http\Middleware\JwtAuthenticate;
 use App\Services\AiChatService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -11,6 +10,12 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class AiChatController extends Controller
 {
+    /** Most messages accepted in one request. */
+    private const MAX_MESSAGES = 50;
+
+    /** Most characters of conversation forwarded to the model per request. */
+    private const MAX_INPUT_CHARS = 24000;
+
     /**
      * POST /api/ai-chat
      *
@@ -42,7 +47,7 @@ class AiChatController extends Controller
         // Validation runs synchronously before the stream opens so that
         // a 422 JSON error is returned correctly for malformed requests.
         $validated = $request->validate([
-            'messages'           => ['required', 'array', 'min:1'],
+            'messages'           => ['required', 'array', 'min:1', 'max:' . self::MAX_MESSAGES],
             'messages.*.role'    => ['required', 'string', 'in:user,assistant'],
             'messages.*.content' => ['required', 'string', 'max:8000'],
         ]);
@@ -57,9 +62,20 @@ class AiChatController extends Controller
         }
         $messages = $messages ?: [end($validated['messages'])];
 
-        // Capture the bearer token now (the Request object is not available
-        // inside the StreamedResponse closure on some SAPI configurations).
-        $bearerToken   = $request->bearerToken();
+        // Cap what is sent to the model: drop the oldest turns until the
+        // forwarded text fits the budget (the newest message always stays).
+        while (count($messages) > 1
+            && array_sum(array_map(fn (array $m) => mb_strlen($m['content']), $messages)) > self::MAX_INPUT_CHARS) {
+            array_shift($messages);
+        }
+        while (count($messages) > 1 && $messages[0]['role'] !== 'user') {
+            array_shift($messages);
+        }
+
+        // Resolve the optional signed-in user now (the Request object is not
+        // available inside the StreamedResponse closure on some SAPI
+        // configurations). Same checks as jwt.auth; anything else is a guest.
+        $user          = JwtAuthenticate::optionalUser($request);
         $apiKey        = config('services.gemini.api_key');
         $model         = config('services.gemini.model', 'gemini-2.0-flash');
         $fallbackModel = config('services.gemini.fallback_model');
@@ -73,7 +89,7 @@ class AiChatController extends Controller
         // text/event-stream headers to the browser. Context building and the
         // Gemini request happen here so the client never blocks waiting for
         // pre-flight DB work.
-        return new StreamedResponse(function () use ($messages, $bearerToken, $apiKey, $model, $fallbackModel, $thinkingLevel, $connectMs, $idleTimeoutSec) {
+        return new StreamedResponse(function () use ($messages, $user, $apiKey, $model, $fallbackModel, $thinkingLevel, $connectMs, $idleTimeoutSec) {
             // Disable PHP output buffering so every echo/flush reaches the
             // browser without waiting for a buffer threshold.
             while (ob_get_level() > 0) {
@@ -86,8 +102,7 @@ class AiChatController extends Controller
             echo ": keepalive\n\n";
             flush();
 
-            // ── 2a. Resolve optional authenticated user ───────────────────────
-            $user = $this->resolveOptionalUserFromToken($bearerToken);
+            // ── 2a. Optional authenticated user (resolved before streaming) ──
             $role = $user?->role ?? 'guest';
 
             // ── 2b. Build lightweight context snapshot ────────────────────────
@@ -283,31 +298,5 @@ class AiChatController extends Controller
             'httpCode'  => $httpCode,
             'curlError' => $curlError,
         ];
-    }
-
-    /**
-     * Attempt to resolve the authenticated user from a raw Bearer token string
-     * without throwing. Returns the User model when a valid token is present,
-     * or null for guest / unauthenticated requests.
-     *
-     * @param string|null $token
-     */
-    private function resolveOptionalUserFromToken(?string $token): ?User
-    {
-        if (!$token) {
-            return null;
-        }
-
-        try {
-            $payload = JwtHelper::verify($token, env('JWT_SECRET'));
-            if (!$payload) {
-                return null;
-            }
-
-            $user = User::find($payload['userId']);
-            return ($user && $user->is_active) ? $user : null;
-        } catch (\Throwable) {
-            return null;
-        }
     }
 }

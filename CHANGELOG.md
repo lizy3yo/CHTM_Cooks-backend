@@ -4,6 +4,65 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.5] - 2026-12-19
+
+### Added
+- Admins may record walk-ins and process walk-in returns for any class.
+- `walk_in_transactions.returned_by` saves who processed each return;
+  walk-in responses include `recordedByRole`, `returnedBy` and
+  `returnedByRole`. Needs `php artisan migrate`.
+
+### Changed
+- Accounts that processed walk-in returns can't be deleted, so the
+  record of who did it is kept.
+
+## [2.0.4] - 2026-12-19
+
+### Changed
+- Admins may approve and decline any class's borrow request, like the
+  superadmin. Cancel and mark missing stay superadmin-only.
+
+## [2.0.3] - 2026-12-19
+
+### Added
+- Replacement cases for walk-ins returned damaged or missing; walk-ins
+  become `resolved` once every piece is received. Needs `php artisan
+  migrate`.
+
+### Fixed
+- Deleting no longer erases history: equipment out on loan, booked or owed
+  can't be deleted, equipment with history stays hidden on permanent
+  delete, and users and classes with records are refused.
+- Unreadable dates, `limit=0` and unknown category ids no longer return 500.
+- Renaming a category updates its equipment; restoring equipment brings its
+  deleted category back.
+- No self-deactivate or self-delete; imported accounts must change their
+  password; no duplicate or overfull classes, and only students enroll;
+  overdue reminders only when overdue; walk-in return date not before the
+  borrow date; support replies return their messages.
+
+### Security
+- Instructors see only their own classes in request notifications, the
+  inventory variance report, stock history and analytics filter labels.
+- Replayed (copied) API calls are refused; the analytics 500 no longer
+  includes the internal error message.
+
+## [2.0.2] - 2026-12-18
+
+### Added
+- Donation report rows include `picture`, the equipment's photo.
+
+### Security
+- Role scoping tightened (instructors see only their classes' students,
+  custodians see no admins, students see no classmates); donations and
+  reconcile are staff only.
+- Rate limits and lockouts keyed on the real client IP; refresh tokens
+  rotate; password reset and change sign out other sessions; reset tokens
+  stored hashed.
+- Uploads and image URLs limited to our Cloudinary folders; CSV exports
+  escape formulas; JWT secrets must be 32+ bytes. Needs `php artisan
+  migrate` and `BFF_SHARED_SECRET` on both servers.
+
 ## [2.0.1] - 2026-12-17
 
 ### Added

@@ -60,7 +60,11 @@ class InventoryReportsController extends Controller
         }
 
         try {
-            return response()->json(InventoryVariance::report($month));
+            $report = InventoryVariance::report($month);
+            if (\App\Services\InstructorPrivacy::applies($user)) {
+                $report = \App\Services\InstructorPrivacy::report($report, $user);
+            }
+            return response()->json($report);
         } catch (\Throwable $e) {
             Log::error('Inventory variance report failed', ['error' => $e->getMessage()]);
             return response()->json(['error' => 'Failed to load the inventory variance.'], 500);

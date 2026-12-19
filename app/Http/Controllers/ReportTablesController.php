@@ -817,6 +817,7 @@ class ReportTablesController extends AnalyticsReportController
                 'donor' => $d->donor_name,
                 'itemName' => $d->item_name,
                 'itemId' => $d->inventory_item_id ? (string) $d->inventory_item_id : null,
+                'picture' => self::itemPicture($d->inventory_item_id),
                 'quantity' => (int) $d->quantity,
                 'unit' => $d->unit,
                 'unitValue' => $d->unit_cost !== null ? (float) $d->unit_cost : null,

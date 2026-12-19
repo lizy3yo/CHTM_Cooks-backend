@@ -23,6 +23,7 @@ class WalkInTransaction extends Model
         'return_date',
         'status',
         'returned_at',
+        'returned_by',
         'notes',
         'created_by',
     ];
@@ -46,5 +47,11 @@ class WalkInTransaction extends Model
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    /** The staff member who processed the return. */
+    public function returner(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'returned_by');
     }
 }

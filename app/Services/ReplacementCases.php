@@ -8,6 +8,7 @@ use App\Models\Notification;
 use App\Models\ReplacementObligation;
 use App\Models\ReplacementObligationEvent;
 use App\Models\User;
+use App\Models\WalkInTransaction;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -77,13 +78,19 @@ class ReplacementCases
 
     /**
      * Who may follow up on a case: the custodian, admin and superadmin for
-     * every case; an instructor only for cases from their own classes.
+     * every case; an instructor only for cases from their own classes (and
+     * walk-ins they lent or that name one of their classes).
      */
     public static function canFollowUp(?User $user, ReplacementObligation $ob): bool
     {
         if (!$user) return false;
         if (in_array($user->role, ['custodian', 'admin', 'superadmin'], true)) return true;
         if ($user->role !== 'instructor') return false;
+
+        if ($ob->isWalkIn()) {
+            return \App\Http\Controllers\WalkInTransactionController::scopeForViewer(WalkInTransaction::query(), $user)
+                ->whereKey($ob->walk_in_transaction_id)->exists();
+        }
 
         $req = BorrowRequest::find($ob->borrow_request_id);
         if (!$req) return false;
@@ -103,6 +110,14 @@ class ReplacementCases
             ->select('id');
     }
 
+    /** Limits a case query to what an instructor follows: their requests and walk-ins. */
+    public static function scopeForInstructor($query, User $user)
+    {
+        $walkIns = \App\Http\Controllers\WalkInTransactionController::scopeForViewer(WalkInTransaction::query(), $user)->select('id');
+        return $query->where(fn ($q) => $q->whereIn('borrow_request_id', self::instructorRequestIds($user))
+            ->orWhereIn('walk_in_transaction_id', $walkIns));
+    }
+
     /** A short reference for pieces received, like a donation receipt: RPL-2026-0001. */
     public static function newReceiptReference(): string
     {
@@ -119,10 +134,10 @@ class ReplacementCases
      */
     public static function ping(ReplacementObligation $ob, User $actor, string $message): void
     {
-        $student = User::find($ob->student_id);
+        $student = $ob->student_id ? User::find($ob->student_id) : null;
         if (!$student) return;
 
-        $code = 'REQ-' . strtoupper(substr((string) $ob->borrow_request_id, -6));
+        $code = $ob->sourceCode() ?? '';
         $actorName = trim("{$actor->first_name} {$actor->last_name}") ?: 'The lab';
         $owed = max(0, (int) $ob->amount - (int) $ob->amount_paid);
         $title = 'Reminder: equipment to replace';

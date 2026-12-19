@@ -7,9 +7,11 @@ use App\Models\WalkInTransaction;
 use App\Models\WalkInTransactionItem;
 use App\Models\InventoryItem;
 use App\Services\AvailabilityService;
+use App\Services\ReplacementCases;
 use App\Services\StockLedger;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Carbon\Carbon;
 use DB;
 
@@ -18,8 +20,8 @@ class WalkInTransactionController extends Controller
     /** Roles allowed to view walk-in transactions. */
     private const VIEW_ROLES = ['instructor', 'custodian', 'superadmin', 'admin'];
 
-    /** Roles allowed to record / return walk-in transactions. Admin is view-only. */
-    private const MANAGE_ROLES = ['instructor', 'custodian', 'superadmin'];
+    /** Roles allowed to record / return walk-in transactions (instructors only for their classes). */
+    private const MANAGE_ROLES = ['instructor', 'custodian', 'superadmin', 'admin'];
 
     /**
      * @param WalkInTransaction|\stdClass $t
@@ -59,6 +61,9 @@ class WalkInTransactionController extends Controller
             'returnedAt' => $t->returned_at ? $t->returned_at->toIso8601String() : null,
             'notes' => $t->notes,
             'recordedBy' => $t->creator ? trim($t->creator->first_name . ' ' . $t->creator->last_name) : null,
+            'recordedByRole' => $t->creator?->role,
+            'returnedBy' => $t->returned_by && $t->returner ? trim($t->returner->first_name . ' ' . $t->returner->last_name) : null,
+            'returnedByRole' => $t->returned_by ? $t->returner?->role : null,
             'createdAt' => $t->created_at->toIso8601String(),
         ];
     }
@@ -71,6 +76,35 @@ class WalkInTransactionController extends Controller
     {
         static $has = null;
         return $has ??= \Illuminate\Support\Facades\Schema::hasColumn('walk_in_transaction_items', 'inspection_notes');
+    }
+
+    /**
+     * Instructors see only walk-ins tagged with a class they teach (walk-ins
+     * store the class's code) and the ones they recorded themselves.
+     */
+    public static function scopeForViewer($query, $user)
+    {
+        if ($user && $user->role === 'instructor') {
+            $codes = DB::table('class_codes')
+                ->whereIn('id', DB::table('class_code_instructor')->where('user_id', $user->id)->select('class_code_id'))
+                ->pluck('code')->filter()->values()->all();
+            $query->where(fn ($q) => $q->where('created_by', $user->id)->orWhereIn('class_code', $codes));
+        }
+        return $query;
+    }
+
+    /** False until the returned_by migration has run. */
+    private static function tracksReturner(): bool
+    {
+        static $ready = null;
+        return $ready ??= Schema::hasColumn('walk_in_transactions', 'returned_by');
+    }
+
+    /** False until the walk-in replacement cases migration has run. */
+    private static function tracksCases(): bool
+    {
+        static $ready = null;
+        return $ready ??= Schema::hasColumn('replacement_obligations', 'walk_in_transaction_id');
     }
 
     private function generateReference(): string
@@ -91,9 +125,9 @@ class WalkInTransactionController extends Controller
             return response()->json(['error' => 'Forbidden'], 403);
         }
 
-        $query = WalkInTransaction::with(['items.inventoryItem', 'creator', 'student'])->orderBy('created_at', 'desc');
+        $query = self::scopeForViewer(WalkInTransaction::with(['items.inventoryItem', 'creator', 'returner', 'student'])->orderBy('created_at', 'desc'), $user);
 
-        if ($request->filled('status') && in_array($request->status, ['borrowed', 'returned', 'missing'])) {
+        if ($request->filled('status') && in_array($request->status, ['borrowed', 'returned', 'missing', 'resolved'])) {
             $query->where('status', $request->status);
         }
         if ($request->filled('search')) {
@@ -134,7 +168,7 @@ class WalkInTransactionController extends Controller
             'purpose' => 'nullable|string',
             'usageLocation' => 'nullable|in:school,outdoor',
             'borrowDate' => 'nullable|date',
-            'returnDate' => 'required|date',
+            'returnDate' => 'required|date|after_or_equal:' . ($request->filled('borrowDate') ? 'borrowDate' : 'today'),
             'items' => 'required|array|min:1',
             'items.*.itemId' => 'nullable',
             'items.*.name' => 'required|string|max:255',
@@ -220,7 +254,7 @@ class WalkInTransactionController extends Controller
                     ]);
                 }
 
-                return $walkIn->load(['items.inventoryItem', 'creator']);
+                return $walkIn->load(['items.inventoryItem', 'creator', 'returner']);
             });
 
             return response()->json($this->transform($transaction), 201);
@@ -242,7 +276,7 @@ class WalkInTransactionController extends Controller
             return response()->json(['error' => 'Forbidden'], 403);
         }
 
-        $walkIn = WalkInTransaction::with(['items.inventoryItem', 'creator', 'student'])->where('reference', $reference)->first();
+        $walkIn = self::scopeForViewer(WalkInTransaction::with(['items.inventoryItem', 'creator', 'returner', 'student']), $user)->where('reference', $reference)->first();
         if (!$walkIn) {
             return response()->json(['error' => 'Walk-in transaction not found'], 404);
         }
@@ -317,6 +351,29 @@ class WalkInTransactionController extends Controller
                                 'user' => $user,
                             ]);
                         }
+
+                        // Damaged or missing pieces are owed back, like on a
+                        // request: one replacement case per line.
+                        if ($affected > 0 && self::tracksCases()) {
+                            ReplacementCases::open([
+                                'walk_in_transaction_id' => $walkIn->id,
+                                'student_id' => $walkIn->student_id,
+                                'borrower_name' => $walkIn->student_name,
+                                'item_id' => $item->item_id,
+                                'item_name' => $item->name,
+                                'item_category' => $item->category,
+                                'quantity' => $affected,
+                                'type' => $status,
+                                'status' => 'pending',
+                                'amount' => $affected,
+                                'amount_paid' => 0,
+                                'resolution_type' => 'replacement',
+                                'incident_date' => Carbon::now(),
+                                'incident_notes' => ($match['notes'] ?? null) ?: 'Damaged or missing when the walk-in came back.',
+                                'due_date' => !empty($match['dueDate']) ? Carbon::parse($match['dueDate']) : Carbon::now()->addDays(7),
+                                'created_by' => $user->id,
+                            ], $user);
+                        }
                     }
                 }
 
@@ -324,13 +381,16 @@ class WalkInTransactionController extends Controller
                 $finalStatus = $request->input('status') ?: ($hasIssue ? 'missing' : 'returned');
                 $walkIn->status = $finalStatus;
                 $walkIn->returned_at = Carbon::now();
+                if (self::tracksReturner()) {
+                    $walkIn->returned_by = $user->id;
+                }
                 if ($request->filled('notes')) {
                     $walkIn->notes = $request->input('notes');
                 }
                 $walkIn->save();
             });
 
-            return response()->json($this->transform($walkIn->fresh(['items.inventoryItem', 'creator'])));
+            return response()->json($this->transform($walkIn->fresh(['items.inventoryItem', 'creator', 'returner'])));
         } catch (\DomainException $e) {
             return response()->json(['error' => $e->getMessage()], 409);
         } catch (\Exception $e) {

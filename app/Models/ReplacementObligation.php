@@ -16,7 +16,9 @@ class ReplacementObligation extends Model
 
     protected $fillable = [
         'borrow_request_id',
+        'walk_in_transaction_id',
         'student_id',
+        'borrower_name',
         'item_id',
         'item_name',
         'item_category',
@@ -54,6 +56,40 @@ class ReplacementObligation extends Model
     public function borrowRequest(): BelongsTo
     {
         return $this->belongsTo(BorrowRequest::class, 'borrow_request_id');
+    }
+
+    public function walkIn(): BelongsTo
+    {
+        return $this->belongsTo(WalkInTransaction::class, 'walk_in_transaction_id');
+    }
+
+    /** True for a case opened from a walk-in rather than a request. */
+    public function isWalkIn(): bool
+    {
+        return !empty($this->walk_in_transaction_id);
+    }
+
+    /**
+     * The request number (REQ-1A2B3C) or walk-in reference (W-1A2B3C) the
+     * case came from. Loads the walk-in when it is not loaded yet.
+     */
+    public function sourceCode(): ?string
+    {
+        if ($this->isWalkIn()) {
+            return $this->walkIn?->reference;
+        }
+        return $this->borrow_request_id ? 'REQ-' . strtoupper(substr((string) $this->borrow_request_id, -6)) : null;
+    }
+
+    /** Who owes the pieces: the student's name, or the walk-in guest's. */
+    public function borrowerName(string $fallback = 'Unknown Student'): string
+    {
+        $student = $this->student;
+        if ($student) {
+            $name = trim("{$student->first_name} {$student->last_name}");
+            if ($name !== '') return $name;
+        }
+        return $this->borrower_name ?: $fallback;
     }
 
     public function student(): BelongsTo

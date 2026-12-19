@@ -46,11 +46,11 @@ class AnalyticsReportController extends Controller
 
     protected function getPeriodRange(string $period, ?string $from = null, ?string $to = null): array
     {
-        $end = $to ? Carbon::parse($to) : Carbon::now();
+        $end = \App\Helpers\SafeDate::parse($to) ?? Carbon::now();
         $end->endOfDay();
 
-        if ($from) {
-            $start = Carbon::parse($from)->startOfDay();
+        if ($fromDate = \App\Helpers\SafeDate::parse($from)) {
+            $start = $fromDate->startOfDay();
             return ['start' => $start, 'end' => $end, 'label' => $start->format('M j, Y') . ' - ' . $end->format('M j, Y')];
         }
 
@@ -84,6 +84,14 @@ class AnalyticsReportController extends Controller
         $asked = array_values(array_filter((array) ($filters['class_code_id'] ?? []), fn ($v) => $v !== null && $v !== ''));
         $allowed = $asked ? array_values(array_intersect(array_map('strval', $asked), $own)) : $own;
         $filters['class_code_id'] = $allowed ?: ['0'];
+        // A student filter only names students of those classes.
+        $students = array_values(array_filter((array) ($filters['student_id'] ?? []), fn ($v) => $v !== null && $v !== ''));
+        if ($students) {
+            $mine = DB::table('class_code_student')->whereIn('class_code_id', $own)->pluck('user_id')
+                ->merge(BorrowRequest::whereIn('class_code_id', $own)->distinct()->pluck('student_id'))
+                ->map(fn ($id) => (string) $id)->unique()->all();
+            $filters['student_id'] = array_values(array_intersect(array_map('strval', $students), $mine)) ?: ['0'];
+        }
         // Other instructors' and custodians' filters don't apply to their view.
         $filters['instructor_id'] = null;
         $filters['custodian_id'] = null;
@@ -547,8 +555,8 @@ class AnalyticsReportController extends Controller
                 'incidentDate' => $o->incident_date ? $o->incident_date->toIso8601String() : null,
                 'resolutionDate' => $o->resolution_date ? $o->resolution_date->toIso8601String() : null,
                 'resolutionType' => $o->resolution_type,
-                'studentName' => $o->student ? ($o->student->first_name . ' ' . $o->student->last_name) : 'Unknown Student',
-                'requestId' => (string) $o->borrow_request_id,
+                'studentName' => $o->borrowerName(),
+                'requestId' => $o->borrow_request_id ? (string) $o->borrow_request_id : null,
                 'requestStatus' => $req ? $req->status : null,
                 'requestCreatedAt' => $req ? $req->created_at->toIso8601String() : null,
                 'requestReturnedAt' => $req ? ($req->returned_at ? $req->returned_at->toIso8601String() : null) : null,
@@ -1409,7 +1417,7 @@ class AnalyticsReportController extends Controller
             return response()->json($report);
         } catch (\Exception $e) {
             Log::error('Failed to generate analytics report: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
-            return response()->json(['error' => 'Failed to generate analytics report', 'detail' => $e->getMessage()], 500);
+            return response()->json(['error' => 'Failed to generate analytics report'], 500);
         }
     }
 

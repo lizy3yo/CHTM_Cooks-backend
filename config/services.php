@@ -48,6 +48,13 @@ return [
         'max_history'    => (int) env('GOOGLE_AI_MAX_HISTORY', 20),
     ],
 
+    // Shared secret the frontend server (BFF) sends as X-BFF-Secret on every
+    // proxied call. Only a request carrying it may set X-Client-IP or send an
+    // unencrypted multipart body. Empty = X-Client-IP is ignored.
+    'bff' => [
+        'shared_secret' => env('BFF_SHARED_SECRET'),
+    ],
+
     'cloudinary' => [
         'cloud_name' => env('CLOUDINARY_CLOUD_NAME'),
         'api_key'    => env('CLOUDINARY_API_KEY'),

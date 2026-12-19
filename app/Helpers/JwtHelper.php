@@ -4,6 +4,31 @@ namespace App\Helpers;
 
 class JwtHelper
 {
+    /** Shortest accepted signing secret, in bytes. */
+    public const MIN_SECRET_BYTES = 32;
+
+    /**
+     * Refuses to sign or verify with weak secrets: JWT_SECRET and
+     * REFRESH_SECRET must each be at least MIN_SECRET_BYTES long and must
+     * differ (otherwise an access token would pass as a refresh token).
+     *
+     * @throws \RuntimeException
+     */
+    public static function assertSecrets(?string $secret = null): void
+    {
+        $jwt = (string) env('JWT_SECRET', '');
+        $refresh = (string) env('REFRESH_SECRET', '');
+        if (strlen($jwt) < self::MIN_SECRET_BYTES || strlen($refresh) < self::MIN_SECRET_BYTES) {
+            throw new \RuntimeException('JWT_SECRET and REFRESH_SECRET must each be at least ' . self::MIN_SECRET_BYTES . ' bytes long.');
+        }
+        if (hash_equals($jwt, $refresh)) {
+            throw new \RuntimeException('JWT_SECRET and REFRESH_SECRET must be different.');
+        }
+        if ($secret !== null && strlen($secret) < self::MIN_SECRET_BYTES) {
+            throw new \RuntimeException('JWT signing secret must be at least ' . self::MIN_SECRET_BYTES . ' bytes long.');
+        }
+    }
+
     /**
      * Encode string to base64url standard
      */
@@ -30,6 +55,7 @@ class JwtHelper
      */
     public static function sign(array $payload, string $secret, string $expiresIn = '1h'): string
     {
+        self::assertSecrets($secret);
         $header = json_encode(['alg' => 'HS256', 'typ' => 'JWT']);
         
         $exp = time() + self::parseExpiresIn($expiresIn);
@@ -50,6 +76,7 @@ class JwtHelper
      */
     public static function verify(string $token, string $secret): ?array
     {
+        self::assertSecrets($secret);
         $parts = explode('.', $token);
         if (count($parts) !== 3) {
             return null;

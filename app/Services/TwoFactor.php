@@ -16,9 +16,10 @@ use Illuminate\Support\Str;
  * Two-step sign-in by emailed code, on when the Security page's "Require
  * two-factor authentication" is set. Applies to every account.
  *
- * A code is 6 digits, valid CODE_MINUTES, MAX_ATTEMPTS tries; it can be sent
- * again after RESEND_SECONDS, up to MAX_SENDS times. Wrong codes are recorded
- * as failed sign-ins, so they count toward the account lockout.
+ * A code is 6 digits, valid CODE_MINUTES, MAX_ATTEMPTS tries per sign-in (a
+ * resent code does not reset them); it can be sent again after
+ * RESEND_SECONDS, up to MAX_SENDS times. Wrong codes are recorded as failed
+ * sign-ins, so they count toward the sign-in lockout, which verify honours.
  *
  * In test mode (see deliveryAddress), codes go only to test inboxes, so
  * testing never emails real people.
@@ -94,6 +95,17 @@ class TwoFactor
             ], 401);
         }
 
+        // The sign-in lockout covers codes too: once locked, this challenge
+        // is spent and the sign-in has to start over later.
+        if (SecurityAudit::isLockedOut($user->email, ClientIp::of($request))) {
+            DB::table('two_factor_challenges')->where('id', $challengeId)->update(['attempts' => self::MAX_ATTEMPTS]);
+            SecurityAudit::recordFailedLogin($user->email, 'too_many_attempts', $request);
+            return response()->json([
+                'error' => 'Too many failed sign-in attempts. Please try again later.',
+                'code' => 'TWO_FACTOR_EXPIRED',
+            ], 429);
+        }
+
         if (!preg_match('/^\d{6}$/', $code) || !Hash::check($code, $row->code_hash)) {
             $attempts = $row->attempts + 1;
             DB::table('two_factor_challenges')->where('id', $challengeId)->update(['attempts' => $attempts]);
@@ -140,7 +152,7 @@ class TwoFactor
         $now = Carbon::now();
         DB::table('two_factor_challenges')->where('id', $challengeId)->update([
             'code_hash' => Hash::make($code),
-            'attempts' => 0,
+            // attempts is kept: a new code does not grant new guesses.
             'sends' => $row->sends + 1,
             'expires_at' => $now->copy()->addMinutes(self::CODE_MINUTES),
             'last_sent_at' => $now,

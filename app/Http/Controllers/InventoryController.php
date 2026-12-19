@@ -389,7 +389,7 @@ class InventoryController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
-            'picture' => 'nullable|string',
+            'picture' => StorageService::imageUrlRules(),
         ]);
 
         if ($validator->fails()) {
@@ -422,7 +422,8 @@ class InventoryController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => 'sometimes|required|string|max:255',
             'description' => 'nullable|string',
-            'picture' => 'nullable|string',
+            // An unchanged picture is kept as is; a new one must be one of our uploads.
+            'picture' => $request->input('picture') === $category->picture ? 'nullable|string' : StorageService::imageUrlRules(),
             'archived' => 'sometimes|boolean',
         ]);
 
@@ -436,6 +437,12 @@ class InventoryController extends Controller
         $category->fill($request->only(['name', 'description', 'picture', 'archived']));
         $category->updated_by = $user->id;
         $category->save();
+
+        // Items keep the category's name too (filters and lists read it), so a
+        // rename carries over to them, including any in the recycle bin.
+        if ($category->wasChanged('name')) {
+            InventoryItem::withTrashed()->where('category_id', $category->id)->update(['category' => $category->name]);
+        }
 
         // Calculate changes
         $changes = [];
@@ -540,7 +547,7 @@ class InventoryController extends Controller
         // `since` narrows this to rows the caller has not seen; `total` still
         // describes the whole visible set so the client can detect deletions.
         ['total' => $total, 'isDelta' => $isDelta] = DeltaQuery::apply($query, $request);
-        $limit = $request->integer('limit', 10);
+        $limit = max(1, $request->integer('limit', 10));
         $page = $request->integer('page', 1);
         $pages = max(1, ceil($total / $limit));
 
@@ -711,9 +718,22 @@ class InventoryController extends Controller
         $rows = DB::table('stock_movements')->where('item_id', $id)
             ->orderByDesc('created_at')->orderByDesc('id')->limit($limit)->get();
 
-        return response()->json([
-            'movements' => $rows->map(fn ($m) => StockLedger::transform($m))->values(),
-        ]);
+        $movements = $rows->map(fn ($m) => StockLedger::transform($m))->values()->all();
+        if (\App\Services\InstructorPrivacy::applies(auth()->user())) {
+            $movements = \App\Services\InstructorPrivacy::movements($movements, auth()->user());
+        }
+        return response()->json(['movements' => $movements]);
+    }
+
+    /** A date from the query string, or null when it is missing or unreadable. */
+    private static function queryDate(Request $request, string $key): ?Carbon
+    {
+        if (!$request->filled($key)) return null;
+        try {
+            return Carbon::parse((string) $request->query($key, $request->input($key)));
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     /**
@@ -722,8 +742,8 @@ class InventoryController extends Controller
      */
     public function getMovements(Request $request)
     {
-        $from = $request->filled('from') ? Carbon::parse($request->query('from'))->startOfDay() : Carbon::now()->startOfMonth();
-        $to = $request->filled('to') ? Carbon::parse($request->query('to'))->endOfDay() : Carbon::now()->endOfDay();
+        $from = self::queryDate($request, 'from')?->startOfDay() ?? Carbon::now()->startOfMonth();
+        $to = self::queryDate($request, 'to')?->endOfDay() ?? Carbon::now()->endOfDay();
         $limit = min(5000, max(1, (int) $request->query('limit', 2000)));
 
         $query = DB::table('stock_movements as m')
@@ -741,14 +761,19 @@ class InventoryController extends Controller
         }
         $rows = $query->orderByDesc('m.created_at')->orderByDesc('m.id')->limit($limit)->get();
 
+        $movements = $rows->map(fn ($m) => StockLedger::transform($m) + [
+            'category' => $m->item_category,
+            'picture' => $m->item_picture,
+        ])->values()->all();
+        if (\App\Services\InstructorPrivacy::applies(auth()->user())) {
+            $movements = \App\Services\InstructorPrivacy::movements($movements, auth()->user());
+        }
+
         return response()->json([
             'from' => $from->toDateString(),
             'to' => $to->toDateString(),
             'types' => StockLedger::TYPES,
-            'movements' => $rows->map(fn ($m) => StockLedger::transform($m) + [
-                'category' => $m->item_category,
-                'picture' => $m->item_picture,
-            ])->values(),
+            'movements' => $movements,
         ]);
     }
 
@@ -766,10 +791,10 @@ class InventoryController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => 'required|string|max:255',
             'category' => 'required|string',
-            'categoryId' => 'nullable|integer',
+            'categoryId' => 'nullable|integer|exists:inventory_categories,id',
             'specification' => 'nullable|string',
             'toolsOrEquipment' => 'nullable|string',
-            'picture' => 'nullable|string',
+            'picture' => StorageService::imageUrlRules(),
             'quantity' => 'required|integer|min:0',
             'donations' => 'nullable|integer|min:0',
             'eomCount' => 'nullable|integer|min:0',
@@ -834,11 +859,12 @@ class InventoryController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => 'sometimes|required|string|max:255',
             'category' => 'sometimes|required|string',
-            'categoryId' => 'nullable|integer',
+            'categoryId' => 'nullable|integer|exists:inventory_categories,id',
             'specification' => 'nullable|string',
             'description' => 'nullable|string',
             'toolsOrEquipment' => 'sometimes|nullable|string',
-            'picture' => 'nullable|string',
+            // An unchanged picture is kept as is; a new one must be one of our uploads.
+            'picture' => $request->input('picture') === $item->picture ? 'nullable|string' : StorageService::imageUrlRules(),
             'quantity' => 'sometimes|required|integer|min:0',
             'donations' => 'nullable|integer|min:0',
             'eomCount' => 'nullable|integer|min:0',
@@ -952,6 +978,10 @@ class InventoryController extends Controller
             return response()->json(['error' => 'Item not found'], 404);
         }
 
+        if ($blocked = $this->deleteBlocker($item)) {
+            return response()->json(['error' => $blocked, 'code' => 'IN_USE'], 409);
+        }
+
         $user = auth()->user();
         $reason = $request->input('reason', 'None provided');
 
@@ -975,14 +1005,34 @@ class InventoryController extends Controller
 
         $this->logActivity('item_deleted', 'item', $item->id, $item->name, null, ['reason' => $reason]);
 
-        // Delete from Cloudinary if configured
-        if ($item->picture) {
-            StorageService::deleteByUrl($item->picture, 'inventory');
-        }
-
+        // The photo stays until the item is removed for good, so restoring
+        // it from the recycle bin brings the photo back too.
         $item->delete(); // Soft delete using softDeletes trait
 
         return response()->json(['success' => true, 'message' => 'Item deleted successfully']);
+    }
+
+    /**
+     * Why an item cannot go to the recycle bin right now, or null: units out
+     * on requests or walk-ins, booked by approved requests, or still owed on
+     * replacement cases.
+     */
+    private function deleteBlocker(InventoryItem $item): ?string
+    {
+        $id = (int) $item->id;
+        if ((AvailabilityService::currentlyOut([$id])[$id] ?? 0) > 0) {
+            return "{$item->name} is out on loan. Delete it after it comes back.";
+        }
+        $booked = \App\Models\BorrowRequestItem::where('item_id', $id)
+            ->whereHas('borrowRequest', fn ($q) => $q->whereIn('status', ['pending_instructor', 'approved_instructor', 'ready_for_pickup']))
+            ->exists();
+        if ($booked) {
+            return "{$item->name} is on an open request. Delete it after that request is finished or cancelled.";
+        }
+        if (\App\Models\ReplacementObligation::where('item_id', $id)->where('status', 'pending')->exists()) {
+            return "{$item->name} still has pieces owed on a replacement case. Delete it after the case is settled.";
+        }
+        return null;
     }
 
     public function bulkDeleteItems(Request $request)
@@ -1003,8 +1053,14 @@ class InventoryController extends Controller
 
         $items = InventoryItem::whereIn('id', $ids)->get();
         $deletedCount = 0;
+        $skipped = [];
 
         foreach ($items as $item) {
+            if ($this->deleteBlocker($item)) {
+                $skipped[] = $item->name;
+                continue;
+            }
+
             // Copy to deleted inventory items
             DeletedInventoryItem::create([
                 'original_id' => $item->id,
@@ -1026,12 +1082,7 @@ class InventoryController extends Controller
             // Log activity
             $this->logActivity('item_deleted', 'item', $item->id, $item->name, null, ['reason' => $reason]);
 
-            // Delete from Cloudinary if configured
-            if ($item->picture) {
-                StorageService::deleteByUrl($item->picture, 'inventory');
-            }
-
-            // Soft delete
+            // Soft delete (the photo stays until it is removed for good)
             $item->delete();
             $deletedCount++;
         }
@@ -1039,6 +1090,9 @@ class InventoryController extends Controller
         return response()->json([
             'success' => true,
             'message' => "Successfully deleted {$deletedCount} items"
+                . ($skipped ? '. Kept ' . count($skipped) . ' still out or booked: ' . implode(', ', array_slice($skipped, 0, 5)) : ''),
+            'deleted' => $deletedCount,
+            'skipped' => $skipped,
         ]);
     }
 
@@ -1048,10 +1102,10 @@ class InventoryController extends Controller
             'items' => 'required|array',
             'items.*.name' => 'required|string|max:255',
             'items.*.category' => 'required|string',
-            'items.*.categoryId' => 'nullable|integer',
+            'items.*.categoryId' => 'nullable|integer|exists:inventory_categories,id',
             'items.*.specification' => 'nullable|string',
             'items.*.toolsOrEquipment' => 'nullable|string',
-            'items.*.picture' => 'nullable|string',
+            'items.*.picture' => StorageService::imageUrlRules(),
             'items.*.quantity' => 'required|integer|min:0',
         ]);
 
@@ -1178,7 +1232,7 @@ class InventoryController extends Controller
         }
 
         $total = $query->count();
-        $limit = $request->integer('limit', 10);
+        $limit = max(1, $request->integer('limit', 10));
         $page = $request->integer('page', 1);
         $pages = max(1, ceil($total / $limit));
 
@@ -1265,7 +1319,7 @@ class InventoryController extends Controller
         $combined = $itemsData->concat($categoriesData)->sortByDesc('deletedAt')->values();
 
         $total = $combined->count();
-        $limit = $request->integer('limit', 10);
+        $limit = max(1, $request->integer('limit', 10));
         $page = $request->integer('page', 1);
         $pages = max(1, ceil($total / $limit));
 
@@ -1278,6 +1332,37 @@ class InventoryController extends Controller
             'limit' => $limit,
             'pages' => $pages
         ]);
+    }
+
+    /**
+     * The category a restored item belongs under: a live category with its
+     * old id or name, or its deleted category brought back from the bin.
+     */
+    private function categoryForRestoredItem(InventoryItem $item, array $itemData): ?InventoryCategory
+    {
+        $oldId = (int) ($itemData['category_id'] ?? 0);
+        $live = ($oldId ? InventoryCategory::find($oldId) : null)
+            ?? ($item->category ? InventoryCategory::where('name', $item->category)->first() : null);
+        if ($live) return $live;
+
+        $doc = $oldId ? DeletedInventoryCategory::where('original_id', $oldId)->latest('id')->first() : null;
+        if (!$doc) return null;
+
+        $data = $doc->category_data;
+        unset($data['id'], $data['deleted_at']);
+        $category = InventoryCategory::create($data);
+        $this->logActivity('category_restored', 'category', $category->id, $category->name, null, ['reason' => 'Restored with ' . $item->name]);
+        // Its other items still in the bin follow it when they are restored.
+        DeletedInventoryItem::where('reason', 'like', 'Parent category deleted:%')->get()
+            ->filter(fn ($d) => (int) ($d->item_data['category_id'] ?? 0) === $oldId)
+            ->each(function ($d) use ($category) {
+                $data = $d->item_data;
+                $data['category_id'] = $category->id;
+                $d->item_data = $data;
+                $d->save();
+            });
+        $doc->delete();
+        return $category;
     }
 
     public function restoreDeletedItem(Request $request)
@@ -1312,9 +1397,22 @@ class InventoryController extends Controller
                 $restored = InventoryItem::create($data);
             }
 
-            // Category counts
+            // An item whose category was deleted comes back under it: the
+            // category is brought back from the recycle bin when needed.
+            if (!$restored->category_id || !InventoryCategory::whereKey($restored->category_id)->exists()) {
+                $category = $this->categoryForRestoredItem($restored, $deletedDoc->item_data ?? []);
+                if ($category) {
+                    $restored->category_id = $category->id;
+                    $restored->category = $category->name;
+                    $restored->save();
+                }
+            }
+
+            // Category counts (recounted: a category brought back above starts
+            // from its old count)
             if ($restored->category_id) {
-                InventoryCategory::where('id', $restored->category_id)->increment('item_count');
+                InventoryCategory::where('id', $restored->category_id)
+                    ->update(['item_count' => InventoryItem::where('category_id', $restored->category_id)->count()]);
             }
 
             $this->logActivity('item_restored', 'item', $restored->id, $restored->name);
@@ -1356,6 +1454,9 @@ class InventoryController extends Controller
                 $doc->delete();
                 $restoredItems++;
             }
+            // Items restored on their own earlier, still named after it, join it again.
+            InventoryItem::whereNull('category_id')->where('category', $restored->name)
+                ->update(['category_id' => $restored->id]);
             $restored->item_count = InventoryItem::where('category_id', $restored->id)->count();
             $restored->save();
 
@@ -1392,15 +1493,18 @@ class InventoryController extends Controller
             }
 
             $item = InventoryItem::withTrashed()->find($deletedDoc->original_id);
-            if ($item) {
-                if ($item->picture) {
-                    StorageService::deleteByUrl($item->picture, 'inventory');
-                }
-                $item->forceDelete();
+            // An item with borrowing history stays as a hidden record so past
+            // requests, walk-ins and reports keep it (see InventoryPurge).
+            $kept = $item && \App\Services\InventoryPurge::hasHistory((int) $item->id);
+            if ($item && $item->trashed()) {
+                \App\Services\InventoryPurge::removeForGood($item);
             }
 
             $deletedDoc->delete();
-            return response()->json(['success' => true, 'message' => 'Item permanently deleted']);
+            return response()->json([
+                'success' => true,
+                'message' => $kept ? 'Removed from the recycle bin. Its borrowing history is kept in past records.' : 'Item permanently deleted',
+            ]);
         } else {
             $deletedDoc = DeletedInventoryCategory::find($id);
             if (!$deletedDoc) {
@@ -1468,16 +1572,16 @@ class InventoryController extends Controller
             $query->where('user_id', $request->userId);
         }
 
-        if ($request->filled('startDate')) {
-            $query->where('timestamp', '>=', Carbon::parse($request->startDate));
+        if ($start = self::queryDate($request, 'startDate')) {
+            $query->where('timestamp', '>=', $start);
         }
 
-        if ($request->filled('endDate')) {
-            $query->where('timestamp', '<=', Carbon::parse($request->endDate));
+        if ($end = self::queryDate($request, 'endDate')) {
+            $query->where('timestamp', '<=', $end);
         }
 
         $total = $query->count();
-        $limit = $request->integer('limit', 15);
+        $limit = max(1, $request->integer('limit', 15));
         $page = $request->integer('page', 1);
         $pages = max(1, ceil($total / $limit));
 
@@ -1487,7 +1591,11 @@ class InventoryController extends Controller
                       ->get();
 
         return response()->json([
-            'activityLogs' => $logs->map(fn($h) => [
+            'activityLogs' => (function ($rows) {
+                return \App\Services\InstructorPrivacy::applies(auth()->user())
+                    ? \App\Services\InstructorPrivacy::activityLogs($rows, auth()->user())
+                    : $rows;
+            })($logs->map(fn($h) => [
                 'id' => (string) $h->id,
                 'action' => $h->action,
                 'entityType' => $h->entity_type,
@@ -1500,7 +1608,7 @@ class InventoryController extends Controller
                 'metadata' => $h->metadata,
                 'ipAddress' => $h->ip_address,
                 'timestamp' => $h->timestamp->toIso8601String()
-            ]),
+            ])->all()),
             'total' => $total,
             'page' => $page,
             'limit' => $limit,
@@ -1570,7 +1678,11 @@ class InventoryController extends Controller
                 'picture'               => 'Picture',
             ];
             $headerTitles = array_map(fn($col) => $columnLabels[$col] ?? ucfirst(preg_replace('/(?<!^)[A-Z]/', ' $0', $col)), $columns);
-            fputcsv($file, $headerTitles);
+            // Spreadsheet apps run a cell starting with = + - @ (or tab/CR) as a formula; a leading quote keeps it text.
+            $safe = fn ($v) => is_string($v) && $v !== '' && !is_numeric($v) && in_array($v[0], ['=', '+', '-', '@', "\t", "\r"], true)
+                ? "'" . $v
+                : $v;
+            fputcsv($file, array_map($safe, $headerTitles));
 
             foreach ($items as $item) {
                 $row = [];
@@ -1592,7 +1704,7 @@ class InventoryController extends Controller
                         default: $row[] = '';
                     }
                 }
-                fputcsv($file, $row);
+                fputcsv($file, array_map($safe, $row));
             }
             fclose($file);
         };
@@ -1648,9 +1760,10 @@ class InventoryController extends Controller
             ];
         });
 
-        // Walk-ins (lent over the counter) hold units too.
+        // Walk-ins (lent over the counter) hold units too; instructors see only their classes' walk-ins.
         $walkIns = \App\Models\WalkInTransactionItem::whereNotNull('item_id')
-            ->whereIn('walk_in_transaction_id', \App\Models\WalkInTransaction::where('status', 'borrowed')->select('id'))
+            ->whereIn('walk_in_transaction_id', \App\Http\Controllers\WalkInTransactionController::scopeForViewer(
+                \App\Models\WalkInTransaction::where('status', 'borrowed'), $user)->select('id'))
             ->get();
         $walkInHeaders = \App\Models\WalkInTransaction::whereIn('id', $walkIns->pluck('walk_in_transaction_id')->unique())->get()->keyBy('id');
         $items = InventoryItem::withTrashed()->whereIn('id', $walkIns->pluck('item_id')->unique())->get()->keyBy('id');

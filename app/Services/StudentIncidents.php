@@ -7,6 +7,7 @@ use App\Models\WalkInTransactionItem;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Damaged and missing items, per registered student, from both places they
@@ -54,16 +55,25 @@ class StudentIncidents
             return collect();
         }
 
-        $obligations = !$includeRequests ? collect() : ReplacementObligation::query()
+        // Walk-ins returned damaged or missing open cases too (2026-12-18);
+        // older walk-ins only have the inspection on their lines (below).
+        $walkInCases = Schema::hasColumn('replacement_obligations', 'walk_in_transaction_id');
+        $obligations = !$includeRequests && !($includeWalkIns && $walkInCases) ? collect() : ReplacementObligation::query()
+            ->with($walkInCases ? ['walkIn'] : [])
+            ->where(function ($q) use ($includeRequests, $includeWalkIns, $walkInCases) {
+                if ($includeRequests) $q->orWhereNotNull('borrow_request_id');
+                // Incidents are per student: a guest's walk-in case is not one.
+                if ($includeWalkIns && $walkInCases) $q->orWhere(fn ($w) => $w->whereNotNull('walk_in_transaction_id')->whereNotNull('student_id'));
+            })
             ->when($studentIds !== null, fn($q) => $q->whereIn('student_id', $studentIds))
             ->when($from, fn($q) => $q->where('incident_date', '>=', $from))
             ->when($to, fn($q) => $q->where('incident_date', '<=', $to))
             ->get()
             ->map(fn(ReplacementObligation $o) => [
                 'id' => 'ro-' . $o->id,
-                'source' => 'request',
-                'reference' => 'REQ-' . strtoupper(substr((string) $o->borrow_request_id, -6)),
-                'requestId' => (string) $o->borrow_request_id,
+                'source' => $o->isWalkIn() ? 'walk_in' : 'request',
+                'reference' => $o->sourceCode(),
+                'requestId' => $o->borrow_request_id ? (string) $o->borrow_request_id : null,
                 'studentId' => (string) $o->student_id,
                 'type' => $o->type,
                 'itemId' => $o->item_id ? (string) $o->item_id : null,
@@ -91,8 +101,10 @@ class StudentIncidents
             $walkIns = WalkInTransactionItem::query()
                 ->with('transaction')
                 ->whereIn('inspection_status', ['damaged', 'missing'])
-                ->whereHas('transaction', function ($q) use ($studentIds, $from, $to) {
+                ->whereHas('transaction', function ($q) use ($studentIds, $from, $to, $walkInCases) {
                     $q->whereNotNull('student_id')
+                        // Walk-ins with cases are already listed above.
+                        ->when($walkInCases, fn($t) => $t->whereNotIn('id', ReplacementObligation::whereNotNull('walk_in_transaction_id')->select('walk_in_transaction_id')))
                         ->when($studentIds !== null, fn($t) => $t->whereIn('student_id', $studentIds))
                         // Inspected at return; fall back to the last update for older rows.
                         ->when($from, fn($t) => $t->where(DB::raw('COALESCE(returned_at, updated_at)'), '>=', $from))

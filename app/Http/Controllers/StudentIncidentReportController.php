@@ -119,8 +119,8 @@ class StudentIncidentReportController extends Controller
     /** @return array{0: ?Carbon, 1: ?Carbon} */
     private function range(Request $request): array
     {
-        $from = $request->query('from') ? Carbon::parse($request->query('from'))->startOfDay() : null;
-        $to = $request->query('to') ? Carbon::parse($request->query('to'))->endOfDay() : null;
+        $from = \App\Helpers\SafeDate::parse($request->query('from'))?->startOfDay();
+        $to = \App\Helpers\SafeDate::parse($request->query('to'))?->endOfDay();
         return [$from, $to];
     }
 
@@ -197,8 +197,8 @@ class StudentIncidentReportController extends Controller
             'pastDue' => $pastDue->count(),
             'pastDueItems' => $pastDue->take(self::PAST_DUE_LIMIT)->map(fn($o) => [
                 'id' => (string) $o->id,
-                'studentId' => (string) $o->student_id,
-                'studentName' => $o->student ? trim("{$o->student->first_name} {$o->student->last_name}") : 'Unknown Student',
+                'studentId' => $o->student_id ? (string) $o->student_id : null,
+                'studentName' => $o->borrowerName(),
                 'itemName' => $o->item_name,
                 'picture' => \App\Models\InventoryItem::withTrashed()->where('id', $o->item_id)->value('picture'),
                 'type' => $o->type,

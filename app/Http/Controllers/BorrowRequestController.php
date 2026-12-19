@@ -268,10 +268,10 @@ class BorrowRequestController extends Controller
         return $this->isStaff($user, $req);
     }
 
-    /** Approving or declining is the instructor's decision; superadmin may override. */
+    /** Approving or declining: the class's instructor, or an admin or superadmin for any class. */
     private function canReview($user, BorrowRequest $req): bool
     {
-        return $user->role === 'superadmin' || $this->isResponsibleInstructor($user, $req);
+        return in_array($user->role, ['superadmin', 'admin'], true) || $this->isResponsibleInstructor($user, $req);
     }
 
     private function canCancel($user, BorrowRequest $req): bool
@@ -384,18 +384,18 @@ class BorrowRequestController extends Controller
         }
 
         // Created-date range (yyyy-mm-dd, inclusive), used by Processed Transactions.
-        if ($request->filled('from')) {
-            $query->where('created_at', '>=', \Carbon\Carbon::parse($request->input('from'))->startOfDay());
+        if ($from = \App\Helpers\SafeDate::parse($request->input('from'))) {
+            $query->where('created_at', '>=', $from->startOfDay());
         }
-        if ($request->filled('to')) {
-            $query->where('created_at', '<=', \Carbon\Carbon::parse($request->input('to'))->endOfDay());
+        if ($to = \App\Helpers\SafeDate::parse($request->input('to'))) {
+            $query->where('created_at', '<=', $to->endOfDay());
         }
 
         // `since` narrows this to rows the caller has not seen; `total` still
         // describes the whole visible set so the client can detect deletions.
         ['total' => $total, 'isDelta' => $isDelta] = DeltaQuery::apply($query, $request);
 
-        $limit = $request->integer('limit', 20);
+        $limit = max(1, $request->integer('limit', 20));
         $page = $request->integer('page', 1);
         $pages = max(1, ceil($total / $limit));
 
@@ -433,16 +433,29 @@ class BorrowRequestController extends Controller
     // static analysis (Intelephense gives up type inference on large methods).
     public function create(Request $request)
     {
+        // Only students borrow through requests (staff use walk-ins).
+        $user = auth()->user();
+        if (!$user || $user->role !== 'student') {
+            return $this->forbidden();
+        }
+
         $invalid = $this->validateCreateInput($request);
         if ($invalid) {
             return $invalid;
         }
 
-        $user = auth()->user();
-
         $blocked = $this->borrowingBlockedResponse($user);
         if ($blocked) {
             return $blocked;
+        }
+
+        // A request goes to one of the student's own classes.
+        $enrolled = DB::table('class_code_student')
+            ->where('class_code_id', (int) $request->classCodeId)
+            ->where('user_id', $user->id)
+            ->exists();
+        if (!$enrolled) {
+            return response()->json(['error' => 'You can only request equipment for a class you are enrolled in.', 'code' => 'NOT_IN_CLASS'], 403);
         }
 
         // Get class instructors to route the request to
@@ -1112,6 +1125,11 @@ class BorrowRequestController extends Controller
 
         if (!$this->isStaff(auth()->user(), $req)) {
             return $this->forbidden();
+        }
+
+        // A return reminder is for equipment still out past its due time.
+        if ($req->status !== 'borrowed' || !$req->return_date || $req->return_date->gte(Carbon::now())) {
+            return response()->json(['error' => 'Only overdue requests get a return reminder.', 'code' => 'WRONG_STAGE'], 409);
         }
 
         $user = auth()->user();

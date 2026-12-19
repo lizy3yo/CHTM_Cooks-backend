@@ -157,6 +157,9 @@ class DataImportController extends Controller
                     'last_name' => trim($row['lastName']),
                     'is_active' => true,
                     'email_verified' => true, // Admin-created accounts are pre-verified
+                    // Everyone in the batch shares the temporary password, so each
+                    // must choose their own at first sign-in (like UserController::create).
+                    'must_change_password' => true,
                     'year_level' => $isStudent ? trim((string) $row['yearLevel']) : null,
                     'block' => $isStudent ? trim((string) $row['block']) : null,
                     'trust_score' => 100,

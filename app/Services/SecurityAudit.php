@@ -15,9 +15,12 @@ use Illuminate\Support\Facades\Log;
  */
 class SecurityAudit
 {
-    /** Rejected sign-ins allowed per account within LOCKOUT_MINUTES. */
+    /** Rejected sign-ins allowed per account and address within LOCKOUT_MINUTES. */
     public const MAX_FAILED_ATTEMPTS = 5;
     public const LOCKOUT_MINUTES = 15;
+    /** Rejected sign-ins allowed per account from all addresses within ACCOUNT_LOCKOUT_MINUTES. */
+    public const MAX_ACCOUNT_FAILED_ATTEMPTS = 20;
+    public const ACCOUNT_LOCKOUT_MINUTES = 60;
 
     /** How long each trail is kept (see the daily prune in routes/console.php). */
     public const KEEP_REQUEST_EVENTS_DAYS = 90;
@@ -60,17 +63,29 @@ class SecurityAudit
     }
 
     /**
-     * True when the account has had MAX_FAILED_ATTEMPTS rejected sign-ins in
-     * the last LOCKOUT_MINUTES. Counted per account (not per address) so a
-     * shared campus network does not lock out everyone behind it.
+     * True when sign-in to the account is refused for now:
+     * - MAX_FAILED_ATTEMPTS rejected sign-ins for the account from this
+     *   address in the last LOCKOUT_MINUTES (so one attacker cannot lock an
+     *   account for everyone else, and a shared campus network is not locked
+     *   out by one person), or
+     * - MAX_ACCOUNT_FAILED_ATTEMPTS for the account from any address in the
+     *   last ACCOUNT_LOCKOUT_MINUTES (stops guessing spread over many addresses).
      */
-    public static function isLockedOut(string $email): bool
+    public static function isLockedOut(string $email, ?string $ip): bool
     {
-        return DB::table('failed_login_attempts')
+        $failures = fn () => DB::table('failed_login_attempts')
             ->where('email', $email)
-            ->where('reason', '!=', 'too_many_attempts')
+            ->where('reason', '!=', 'too_many_attempts');
+
+        $fromHere = $failures()
+            ->where('ip', $ip ?? 'unknown')
             ->where('occurred_at', '>=', Carbon::now()->subMinutes(self::LOCKOUT_MINUTES))
-            ->count() >= self::MAX_FAILED_ATTEMPTS;
+            ->count();
+        if ($fromHere >= self::MAX_FAILED_ATTEMPTS) return true;
+
+        return $failures()
+            ->where('occurred_at', '>=', Carbon::now()->subMinutes(self::ACCOUNT_LOCKOUT_MINUTES))
+            ->count() >= self::MAX_ACCOUNT_FAILED_ATTEMPTS;
     }
 
     public static function isBlockedIp(?string $ip): bool
