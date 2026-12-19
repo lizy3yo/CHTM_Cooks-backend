@@ -288,7 +288,7 @@ class UserController extends Controller
             'inventory_items' => ['created_by'],
             'inventory_categories' => ['created_by'],
             'donations' => ['created_by'],
-            'walk_in_transactions' => ['created_by', 'student_id'],
+            'walk_in_transactions' => ['created_by', 'returned_by', 'student_id'],
             'deleted_inventory_items' => ['deleted_by'],
             'deleted_inventory_categories' => ['deleted_by'],
             'inventory_history' => ['user_id'],

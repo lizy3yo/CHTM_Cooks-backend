@@ -771,12 +771,19 @@ class SystemAccountsAndOpsTest extends TestCase
         $a = $this->request($this->studentA, $this->classA, 'pending_instructor');
         $this->send('DELETE', "/api/borrow-requests/{$a->id}", [], $this->admin)->assertStatus(403);
         $this->send('POST', "/api/borrow-requests/{$a->id}/approve", [], $this->admin)->assertStatus(200);
-        $this->assertSame('approved_instructor', $this->read("/api/borrow-requests/{$a->id}", $this->studentA)['status']);
+        $read = $this->read("/api/borrow-requests/{$a->id}", $this->custodian);
+        $this->assertSame('approved_instructor', $read['status']);
+        // The log names the admin who approved it, with their role.
+        $approved = collect($read['events'])->firstWhere('event', 'approved');
+        $this->assertSame((string) $this->admin->id, (string) $approved['actorId']);
+        $this->assertSame('admin', $approved['actorRole']);
+        $this->assertSame(trim($this->admin->first_name . ' ' . $this->admin->last_name), $approved['actorName']);
 
         $c = $this->request($this->studentC, $this->classB, 'pending_instructor');
         $this->send('POST', "/api/borrow-requests/{$c->id}/reject", ['reason' => 'Lab closed'], $this->admin)->assertStatus(200);
         $this->assertSame('rejected', $c->fresh()->status);
         $this->assertSame('Lab closed', $c->fresh()->reject_reason);
+        $this->assertSame('admin', DB::table('borrow_request_events')->where('borrow_request_id', $c->id)->where('event', 'rejected')->value('actor_role'));
 
         // Custodians still may not decide.
         $b = $this->request($this->studentA, $this->classA, 'pending_instructor');
@@ -1011,8 +1018,17 @@ class SystemAccountsAndOpsTest extends TestCase
         // Admins return any class's walk-in, and the equipment goes back.
         $before = (int) DB::table('inventory_items')->where('id', $this->itemId)->value('quantity');
         $ref2 = $this->decrypt($this->send('POST', '/api/walk-in-transactions', $this->walkInBody(['classCode' => 'CK-201']), $this->custodian)->assertStatus(201))['id'];
-        $this->send('POST', "/api/walk-in-transactions/{$ref2}/return", $back, $this->admin)->assertStatus(200);
+        $returned = $this->decrypt($this->send('POST', "/api/walk-in-transactions/{$ref2}/return", $back, $this->admin)->assertStatus(200));
         $this->assertSame('returned', DB::table('walk_in_transactions')->where('reference', $ref2)->value('status'));
+        // Who lent it and who checked the return are both kept.
+        $this->assertSame(trim($this->admin->first_name . ' ' . $this->admin->last_name), $returned['returnedBy']);
+        $this->assertSame('admin', $returned['returnedByRole']);
+        $this->assertSame('custodian', $returned['recordedByRole']);
+        $row = collect($this->read('/api/walk-in-transactions', $this->custodian)['walkIns'])->firstWhere('id', $ref2);
+        $this->assertSame($returned['returnedBy'], $row['returnedBy']);
+        // The first walk-in above was checked by the other instructor.
+        $first = collect($this->read('/api/walk-in-transactions', $this->custodian)['walkIns'])->firstWhere('id', $ref);
+        $this->assertSame('instructor', $first['returnedByRole']);
         $this->assertSame($before, (int) DB::table('inventory_items')->where('id', $this->itemId)->value('quantity'));
     }
 
