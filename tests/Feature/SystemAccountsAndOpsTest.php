@@ -765,11 +765,10 @@ class SystemAccountsAndOpsTest extends TestCase
         $this->assertSame('rejected', $c->fresh()->status);
     }
 
-    public function test_admin_may_approve_and_decline_any_class_but_not_cancel(): void
+    public function test_admin_may_approve_decline_and_cancel_any_class(): void
     {
-        // Admins approve and decline requests from every class, like the superadmin.
+        // Admins approve, decline and cancel requests from every class, like the superadmin.
         $a = $this->request($this->studentA, $this->classA, 'pending_instructor');
-        $this->send('DELETE', "/api/borrow-requests/{$a->id}", [], $this->admin)->assertStatus(403);
         $this->send('POST', "/api/borrow-requests/{$a->id}/approve", [], $this->admin)->assertStatus(200);
         $read = $this->read("/api/borrow-requests/{$a->id}", $this->custodian);
         $this->assertSame('approved_instructor', $read['status']);
@@ -785,8 +784,17 @@ class SystemAccountsAndOpsTest extends TestCase
         $this->assertSame('Lab closed', $c->fresh()->reject_reason);
         $this->assertSame('admin', DB::table('borrow_request_events')->where('borrow_request_id', $c->id)->where('event', 'rejected')->value('actor_role'));
 
-        // Custodians still may not decide.
+        // An admin cancels another class's approved request; who did it is kept.
+        $x = $this->request($this->studentC, $this->classB, 'approved_instructor');
+        $res = $this->decrypt($this->send('DELETE', "/api/borrow-requests/{$x->id}", [], $this->admin)->assertStatus(200));
+        $this->assertSame('cancelled', $x->fresh()->status);
+        $this->assertSame((string) $this->admin->id, (string) $x->fresh()->cancelled_by);
+        $this->assertSame((string) $this->admin->id, $res['cancelledBy']['id']);
+        $this->assertSame('admin', DB::table('borrow_request_events')->where('borrow_request_id', $x->id)->where('event', 'cancelled')->value('actor_role'));
+
+        // Custodians still may not decide or cancel.
         $b = $this->request($this->studentA, $this->classA, 'pending_instructor');
+        $this->send('DELETE', "/api/borrow-requests/{$b->id}", [], $this->custodian)->assertStatus(403);
         $this->send('POST', "/api/borrow-requests/{$b->id}/approve", [], $this->custodian)->assertStatus(403);
         $this->send('POST', "/api/borrow-requests/{$b->id}/reject", ['reason' => 'No'], $this->custodian)->assertStatus(403);
         $this->assertSame('pending_instructor', $b->fresh()->status);
