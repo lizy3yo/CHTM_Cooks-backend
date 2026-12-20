@@ -4,6 +4,19 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.8] - 2026-12-20
+
+### Added
+- The borrowing register report takes `focus`, `day_from`, `day_to`,
+  `dow` and `hour`, so a report card or chart can list the records behind
+  its number.
+- The out and overdue report returns `openCases`, the requests with
+  replacement pieces still owed.
+
+### Fixed
+- The requests-per-day and busiest-hours charts count in Philippine time
+  instead of UTC.
+
 ## [2.0.6] - 2026-12-19
 
 ### Added
