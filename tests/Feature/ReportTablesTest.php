@@ -154,6 +154,77 @@ class ReportTablesTest extends TestCase
         $this->assertCount(2, $r['late']);
     }
 
+    public function test_summary_cards_show_the_rows_behind_their_numbers(): void
+    {
+        $onTime = $this->request('returned', now()->subDays(8), now()->subDays(9));
+        $lost = $this->request('missing', now()->subDays(7), now()->subDays(7));
+        DB::table('borrow_request_items')->where('borrow_request_id', $lost->id)->update(['missing_quantity' => 1, 'good_quantity' => 1]);
+        DB::table('replacement_obligations')->insert([
+            'borrow_request_id' => $lost->id, 'student_id' => $this->student->id, 'item_id' => $this->itemId,
+            'item_name' => 'Chef Knife', 'quantity' => 1, 'type' => 'missing', 'status' => 'pending',
+            'amount' => 3, 'amount_paid' => 0, 'incident_date' => now()->subDays(7), 'created_by' => $this->custodian->id,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $declined = $this->request('rejected', now()->subDays(4));
+        DB::table('borrow_requests')->where('id', $declined->id)->update(['picked_up_at' => null]);
+
+        $all = $this->fetchReport('register');
+        $this->assertSame(3, $all['summary']['requests']);
+
+        // "Items borrowed": the two that were handed over, and their pieces add up to the card.
+        $borrowed = $this->fetchReport('register?focus=borrowed');
+        $this->assertSame(2, $borrowed['total']);
+        $this->assertSame($all['summary']['unitsBorrowed'], array_sum(array_map(fn ($r) => array_sum(array_column($r['items'], 'quantity')), $borrowed['rows'])));
+
+        // "Returned on time": the returns the percentage is worked out from.
+        $this->assertSame($all['summary']['returned'], $this->fetchReport('register?focus=returned')['total']);
+
+        // "Missing items": only the borrowing with a missing piece.
+        $missing = $this->fetchReport('register?focus=missing');
+        $this->assertSame([(string) $lost->id], array_column($missing['rows'], 'id'));
+        $this->assertSame(1, $all['summary']['missingUnits']);
+
+        // "Open replacement cases": the list matches the number.
+        $out = $this->fetchReport('outstanding');
+        $this->assertSame(1, $out['summary']['openReplacements']);
+        $this->assertSame([(string) $lost->id], array_column($out['openCases'], 'id'));
+        $this->assertNotContains((string) $onTime->id, array_column($out['openCases'], 'id'));
+    }
+
+    public function test_overview_chart_rows_open_the_requests_behind_them(): void
+    {
+        $a = $this->request('returned', now()->subDays(6), now()->subDays(7));
+        $b = $this->request('rejected', now()->subDays(3));
+        $c = $this->request('returned', now()->subDays(2), now()->subDays(3));
+        // Stored in UTC, counted in Philippine time: 9:15 AM in Manila is 1:15 AM UTC.
+        $at = fn ($r, Carbon $when) => DB::table('borrow_requests')->where('id', $r->id)->update(['created_at' => $when->copy()->utc()]);
+        $monday9 = now('Asia/Manila')->subDays(14)->startOfWeek()->setTime(9, 15);
+        $at($a, $monday9);
+        $at($b, $monday9->copy()->addDays(2)->setTime(9, 40));
+        $at($c, $monday9->copy()->addDays(2)->setTime(14, 5));
+        $from = $monday9->copy()->subDays(2)->toDateString();
+        $get = fn (string $q) => $this->decrypt($this->getJson("/api/reports/register?period=month&from={$from}&kind=request&{$q}", $this->auth($this->custodian))->assertStatus(200));
+        $ids = fn (array $r) => array_map('intval', array_column($r['rows'], 'id'));
+
+        // Requests per day: one day, then a week.
+        $wed = $monday9->copy()->addDays(2)->toDateString();
+        $this->assertEqualsCanonicalizing([$b->id, $c->id], $ids($get("day_from={$wed}&day_to={$wed}")));
+        $this->assertCount(3, $get('day_from=' . $monday9->toDateString() . '&day_to=' . $monday9->copy()->addDays(6)->toDateString())['rows']);
+
+        // Busiest days and hours: Wednesday (4) at 9.
+        $this->assertSame([$b->id], $ids($get('dow=4&hour=9')));
+
+        // Requests by status.
+        $this->assertSame([$b->id], $ids($get('status=rejected')));
+
+        // The charts themselves count the same way: Wednesday 9 AM, not 1 AM.
+        $chart = $this->decrypt($this->getJson("/api/reports/analytics?period=month&from={$from}", $this->auth($this->custodian))->assertStatus(200));
+        $heat = collect($chart['borrowRequests']['peakHeatmap']);
+        $this->assertSame(1, $heat->firstWhere(fn ($c) => $c['dayOfWeek'] === 4 && $c['hour'] === 9)['count'] ?? null);
+        $this->assertNull($heat->firstWhere(fn ($c) => $c['hour'] === 1));
+        $this->assertSame(2, collect($chart['borrowRequests']['requestsOverTime'])->firstWhere('date', $wed)['count'] ?? null);
+    }
+
     public function test_damage_lists_cases_with_the_student(): void
     {
         $req = $this->request('returned', now()->subDays(6), now()->subDays(6));

@@ -348,6 +348,23 @@ class ReportTablesController extends AnalyticsReportController
             $walkIns = $this->walkInQuery($ctx['filters'])
                 ->whereBetween('borrow_date', [$ctx['start'], $ctx['end']])->get();
 
+            // A clicked Overview chart bar or cell: the requests made on those
+            // days, or on that weekday at that hour, in Philippine time. Counted
+            // the way the analytics charts count (buildRequestsOverTime, buildPeakHeatmap).
+            $dayFrom = $request->query('day_from');
+            $dayTo = $request->query('day_to', $dayFrom);
+            $dow = $request->query('dow');
+            $hour = $request->query('hour');
+            $inSlice = function ($r) use ($dayFrom, $dayTo, $dow, $hour) {
+                $at = $r->created_at->copy()->setTimezone(AnalyticsReportController::LOCAL_TIMEZONE);
+                $day = $at->format('Y-m-d');
+                if ($dayFrom && ($day < $dayFrom || $day > $dayTo)) return false;
+                if ($dow !== null && $dow !== '' && $at->dayOfWeek + 1 !== (int) $dow) return false;
+                if ($hour !== null && $hour !== '' && $at->hour !== (int) $hour) return false;
+                return true;
+            };
+            $sliced = $dayFrom || ($dow !== null && $dow !== '');
+
             $all = $requests->map(fn ($r) => $this->requestRow($r, $now))
                 ->concat($walkIns->map(fn ($w) => $this->walkInRow($w, $now)));
 
@@ -365,6 +382,11 @@ class ReportTablesController extends AnalyticsReportController
                 'missingUnits' => (int) $all->sum(fn ($row) => array_sum(array_column($row['items'], 'missing'))),
             ];
 
+            if ($sliced) {
+                $keep = $requests->filter($inSlice)->map(fn ($r) => (string) $r->id)->flip();
+                $all = $all->filter(fn ($row) => $row['kind'] === 'request' && isset($keep[$row['id']]));
+            }
+
             $statusCounts = $all->countBy('status')->all();
 
             $kind = $request->query('kind', 'all');
@@ -375,6 +397,14 @@ class ReportTablesController extends AnalyticsReportController
             if ($status && $status !== 'all') {
                 $all = $all->where('status', $status);
             }
+            // A clicked summary card shows the rows behind its number.
+            $handedOverIds = $handedOver->map(fn ($r) => (string) $r->id)->flip();
+            $all = match ($request->query('focus')) {
+                'borrowed' => $all->filter(fn ($row) => $row['kind'] === 'walk_in' || isset($handedOverIds[$row['id']])),
+                'returned' => $all->filter(fn ($row) => $row['kind'] === 'request' && $row['returnedAt'] && $row['dueAt']),
+                'missing' => $all->filter(fn ($row) => array_sum(array_column($row['items'], 'missing')) > 0),
+                default => $all,
+            };
             $search = mb_strtolower(trim((string) $request->query('search', '')));
             if ($search !== '') {
                 $all = $all->filter(fn ($row) => str_contains(self::rowText($row), $search));
@@ -439,6 +469,13 @@ class ReportTablesController extends AnalyticsReportController
             })->concat($dueWalkIns->map(fn ($w) => $this->walkInRow($w, $now) + ['replacement' => null]))
                 ->sortByDesc(fn ($r) => $r['daysLate'] ?? 0)->values();
 
+            // Any date: requests whose replacement pieces are still owed.
+            $openCases = $this->applyRequestFilters(
+                BorrowRequest::with($with)->whereIn('id', ReplacementObligation::where('status', '!=', 'replaced')->select('borrow_request_id')),
+                $filters
+            )->get()->map(fn ($r) => $this->requestRow($r, $now) + ['replacement' => 'pending'])
+                ->sortByDesc(fn ($r) => $r['returnedAt'] ?? $r['dueAt'] ?? '')->values();
+
             $notReturned = $late->filter(fn ($r) => !$r['returnedAt'])->count();
             $summary = [
                 'out' => $out->count(),
@@ -448,13 +485,10 @@ class ReportTablesController extends AnalyticsReportController
                 'lateReturns' => $late->count() - $notReturned,
                 'notReturned' => $notReturned,
                 'missingUnits' => (int) $late->sum(fn ($r) => array_sum(array_column($r['items'], 'missing'))),
-                'openReplacements' => $this->applyRequestFilters(
-                    BorrowRequest::query()->whereIn('id', ReplacementObligation::where('status', '!=', 'replaced')->select('borrow_request_id')),
-                    $filters
-                )->count(),
+                'openReplacements' => $openCases->count(),
             ];
 
-            return response()->json(['summary' => $summary, 'out' => $out->all(), 'late' => $late->all()]);
+            return response()->json(['summary' => $summary, 'out' => $out->all(), 'late' => $late->all(), 'openCases' => $openCases->all()]);
         } catch (\Throwable $e) {
             return $this->failed('out and overdue', $e);
         }
