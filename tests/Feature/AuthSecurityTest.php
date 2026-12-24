@@ -6,8 +6,8 @@ use App\Helpers\ClientIp;
 use App\Helpers\JwtHelper;
 use App\Http\Middleware\JwtAuthenticate;
 use App\Models\User;
+use App\Services\EmailService;
 use App\Services\SystemSettings;
-use App\Services\TwoFactor;
 use App\Services\UserSessions;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -15,6 +15,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
 use Tests\TestCase;
 
 /**
@@ -286,13 +287,32 @@ class AuthSecurityTest extends TestCase
     {
         SystemSettings::put(SystemSettings::SECURITY, ['require2FA' => true], null);
 
-        foreach (TwoFactor::EXEMPT_EMAILS as $email) {
+        foreach (User::BASE_STAFF_EMAILS as $email) {
             $this->assertArrayHasKey('accessToken', $this->login($this->user(['email' => $email])), $email);
         }
 
         $other = $this->login($this->user(['email' => 'real.superadmin@gmail.com', 'role' => 'superadmin']));
         $this->assertTrue($other['twoFactorRequired']);
         $this->assertArrayNotHasKey('accessToken', $other);
+    }
+
+    public function test_base_staff_accounts_are_never_emailed_or_reset_by_email(): void
+    {
+        $sent = fn () => collect(Mail::mailer()->getSymfonyTransport()->messages())
+            ->map(fn ($m) => $m->getEnvelope()->getRecipients()[0]->getAddress())->all();
+
+        foreach (User::BASE_STAFF_EMAILS as $email) {
+            $user = $this->user(['email' => $email]);
+            $this->send('/api/auth/forgot-password', ['email' => strtoupper($email)])->assertStatus(200);
+            $this->assertNull($user->fresh()->password_reset_token, $email);
+            EmailService::sendPasswordResetSuccessEmail($email, 'Staff');
+        }
+        $this->assertSame([], $sent());
+
+        $real = $this->user(['email' => 'real.staff@gmail.com']);
+        $this->send('/api/auth/forgot-password', ['email' => $real->email])->assertStatus(200);
+        $this->assertNotNull($real->fresh()->password_reset_token);
+        $this->assertSame(['real.staff@gmail.com'], $sent());
     }
 
     public function test_ai_chat_treats_revoked_tokens_as_guests_and_throttles_guests(): void

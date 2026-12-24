@@ -15,7 +15,8 @@ use Illuminate\Support\Str;
 /**
  * Two-step sign-in by emailed code, on when the Security page's "Require
  * two-factor authentication" is set. Applies to every account except
- * EXEMPT_EMAILS.
+ * the base staff accounts (User::BASE_STAFF_EMAILS), whose codes nobody could
+ * read.
  *
  * A code is 6 digits, valid CODE_MINUTES, MAX_ATTEMPTS tries per sign-in (a
  * resent code does not reset them); it can be sent again after
@@ -32,21 +33,9 @@ class TwoFactor
     public const RESEND_SECONDS = 60;
     public const MAX_SENDS = 5;
 
-    /**
-     * The base staff accounts (DatabaseSeeder). Their addresses are not real
-     * inboxes of ours, so a code could never be read; they sign in with the
-     * password alone.
-     */
-    public const EXEMPT_EMAILS = [
-        'superadmin@gmail.com',
-        'admin@gmail.com',
-        'custodian@gmail.com',
-        'instructor@gmail.com',
-    ];
-
     public static function required(User $user): bool
     {
-        if (in_array(strtolower($user->email), self::EXEMPT_EMAILS, true)) {
+        if (User::isBaseStaffEmail($user->email)) {
             return false;
         }
         return (bool) (SystemSettings::get(SystemSettings::SECURITY)['value']['require2FA'] ?? false);

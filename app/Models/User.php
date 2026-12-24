@@ -15,6 +15,24 @@ class User extends Authenticatable
     use HasFactory, Notifiable;
 
     /**
+     * The base staff accounts (DatabaseSeeder). These are sign-in names, not
+     * inboxes of ours: a stranger may own them. So they are never emailed
+     * (AppServiceProvider), can't reset a password by email, and skip
+     * two-factor sign-in.
+     */
+    public const BASE_STAFF_EMAILS = [
+        'superadmin@gmail.com',
+        'admin@gmail.com',
+        'custodian@gmail.com',
+        'instructor@gmail.com',
+    ];
+
+    public static function isBaseStaffEmail(string $email): bool
+    {
+        return in_array(strtolower(trim($email)), self::BASE_STAFF_EMAILS, true);
+    }
+
+    /**
      * The attributes that are mass assignable.
      *
      * @var list<string>
