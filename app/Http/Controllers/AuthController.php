@@ -179,7 +179,7 @@ class AuthController extends Controller
 
         // Two-step sign-in (Security page): the password alone is not enough;
         // the sign-in finishes in verifyTwoFactor once the emailed code is entered.
-        if (TwoFactor::required()) {
+        if (TwoFactor::required($user)) {
             return TwoFactor::begin($user, $request, (bool) $request->rememberMe);
         }
 

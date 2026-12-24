@@ -6,6 +6,8 @@ use App\Helpers\ClientIp;
 use App\Helpers\JwtHelper;
 use App\Http\Middleware\JwtAuthenticate;
 use App\Models\User;
+use App\Services\SystemSettings;
+use App\Services\TwoFactor;
 use App\Services\UserSessions;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -278,6 +280,19 @@ class AuthSecurityTest extends TestCase
             ]);
         }
         $this->send('/api/auth/2fa/verify', ['challengeId' => 'challenge-1', 'code' => '000000'])->assertStatus(429);
+    }
+
+    public function test_two_factor_skips_only_the_base_staff_accounts(): void
+    {
+        SystemSettings::put(SystemSettings::SECURITY, ['require2FA' => true], null);
+
+        foreach (TwoFactor::EXEMPT_EMAILS as $email) {
+            $this->assertArrayHasKey('accessToken', $this->login($this->user(['email' => $email])), $email);
+        }
+
+        $other = $this->login($this->user(['email' => 'real.superadmin@gmail.com', 'role' => 'superadmin']));
+        $this->assertTrue($other['twoFactorRequired']);
+        $this->assertArrayNotHasKey('accessToken', $other);
     }
 
     public function test_ai_chat_treats_revoked_tokens_as_guests_and_throttles_guests(): void
