@@ -66,6 +66,18 @@ return [
             'transport' => 'resend',
         ],
 
+        // Brevo over HTTPS (App\Mail\BrevoTransport), for hosts that block
+        // SMTP ports. The key is services.brevo.key.
+        'brevo' => [
+            'transport' => 'brevo',
+        ],
+
+        // A Gmail account over HTTPS (App\Mail\GmailApiTransport), for the same
+        // hosts. The keys are services.gmail.
+        'gmail' => [
+            'transport' => 'gmail',
+        ],
+
         'sendmail' => [
             'transport' => 'sendmail',
             'path' => env('MAIL_SENDMAIL_PATH', '/usr/sbin/sendmail -bs -i'),

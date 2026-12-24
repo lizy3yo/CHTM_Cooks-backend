@@ -4,8 +4,11 @@ namespace App\Providers;
 
 use App\Helpers\ClientIp;
 use App\Http\Middleware\JwtAuthenticate;
+use App\Mail\BrevoTransport;
+use App\Mail\GmailApiTransport;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 
@@ -25,6 +28,12 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->defineRateLimiters();
+        Mail::extend('brevo', fn () => new BrevoTransport((string) config('services.brevo.key')));
+        Mail::extend('gmail', fn () => new GmailApiTransport(
+            (string) config('services.gmail.client_id'),
+            (string) config('services.gmail.client_secret'),
+            (string) config('services.gmail.refresh_token'),
+        ));
     }
 
     /**
