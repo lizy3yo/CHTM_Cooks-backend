@@ -4,6 +4,21 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.10] - 2026-12-24
+
+### Added
+- Email can be sent over HTTPS through the Gmail API or Brevo, for hosts
+  that block SMTP. Nothing changes until `MAIL_MAILER` is changed.
+
+### Changed
+- Students can book only the day after tomorrow or the day after that
+  (`maxAdvanceDays` defaults to 3, was 7).
+- The four base staff accounts sign in without a two-factor code.
+
+### Security
+- The four base staff accounts are never emailed and get no password
+  reset link, because those addresses are not the lab's inboxes.
+
 ## [2.0.8] - 2026-12-20
 
 ### Added

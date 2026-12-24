@@ -521,7 +521,7 @@ class BorrowRequestController extends Controller
      */
     public static function bookingWindow(): array
     {
-        $ahead = (int) (SystemSettings::get(SystemSettings::BORROWING)['value']['maxAdvanceDays'] ?? 7);
+        $ahead = (int) (SystemSettings::get(SystemSettings::BORROWING)['value']['maxAdvanceDays'] ?? 3);
         // Days are counted on the lab's calendar (Manila), not the server's UTC
         // clock, so early-morning requests get the same days the students see.
         $today = Carbon::today('Asia/Manila');
@@ -538,7 +538,7 @@ class BorrowRequestController extends Controller
     private function validateCreateInput(Request $request): ?\Illuminate\Http\JsonResponse
     {
         // Bookings open on the day after tomorrow (no same-day or next-day
-        // requests) and close maxAdvanceDays ahead (Borrowing settings, default 7).
+        // requests) and close maxAdvanceDays ahead (Borrowing settings, default 3: two days).
         // The student form enforces the same window, but a stale page or a
         // direct API call would otherwise slip past it.
         [$earliestDay, $latestDay] = self::bookingWindow();

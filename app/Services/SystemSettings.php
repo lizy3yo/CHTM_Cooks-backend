@@ -29,11 +29,11 @@ class SystemSettings
                 'require2FA' => false,
                 'sessionTimeoutMinutes' => 30,
             ],
-            // Matches what the app already did without stored settings:
-            // walk-ins allowed up to 30 days, student bookings up to 2 days ahead.
+            // Walk-ins may run up to 30 days. Students book the day after
+            // tomorrow or the day after that (3 days ahead).
             self::BORROWING => [
                 'maxStandardDays' => 30,
-                'maxAdvanceDays' => 7,
+                'maxAdvanceDays' => 3,
                 'allowExtendedBorrowing' => false,
                 'maxExtendedDays' => 30,
                 'requireExtendedJustification' => true,
