@@ -472,10 +472,12 @@ class DonationAndObligationController extends Controller
             'items.*.unit' => 'nullable|string|max:50',
             'items.*.category' => 'nullable|string|max:255',
             'items.*.toolsOrEquipment' => 'nullable|in:Tools,Equipment',
+            'items.*.picture' => array_merge(\App\Services\StorageService::imageUrlRules(), ['max:255']),
         ], [], [
             'representativeName' => 'representative', 'dateDonated' => 'date donated',
             'orNumber' => 'OR number', 'declaredTotal' => 'total value',
             'items.*.itemName' => 'item name', 'items.*.quantity' => 'quantity', 'items.*.unitCost' => 'value',
+            'items.*.picture' => 'photo',
         ]);
 
         if ($validator->fails()) {
@@ -546,6 +548,7 @@ class DonationAndObligationController extends Controller
 
                 $item = InventoryItem::where('archived', false)
                     ->whereRaw('LOWER(name) = ?', [mb_strtolower($name)])
+                    ->orderBy('id')
                     ->first();
 
                 if ($item) {
@@ -554,6 +557,10 @@ class DonationAndObligationController extends Controller
                         'reason' => 'Donation received',
                         'sourceType' => 'donation',
                     ]);
+                    // A photo is only added where there is none; it never replaces one.
+                    if (!$item->picture && !empty($row['picture'])) {
+                        InventoryItem::whereKey($item->id)->update(['picture' => $row['picture']]);
+                    }
                     if ($baselineFollows) {
                         $item->increment('eom_count', $quantity);
                     }
@@ -570,6 +577,7 @@ class DonationAndObligationController extends Controller
                         'category' => $category->name,
                         'category_id' => $category->id,
                         'tools_or_equipment' => $type,
+                        'picture' => $row['picture'] ?? null,
                         'quantity' => 0,
                         'unit_price' => $unitCost,
                         'donations' => $quantity,
