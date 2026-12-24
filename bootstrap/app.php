@@ -16,6 +16,7 @@ return Application::configure(basePath: dirname(__DIR__))
             // Blocked addresses are refused before anything else runs.
             \App\Http\Middleware\SecurityGate::class,
             \App\Http\Middleware\DecryptRequestAndEncryptResponse::class,
+            \App\Http\Middleware\PlainValidationMessage::class,
         ]);
         $middleware->alias([
             'jwt.auth' => \App\Http\Middleware\JwtAuthenticate::class,

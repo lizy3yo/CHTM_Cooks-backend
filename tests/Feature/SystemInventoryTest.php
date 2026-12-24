@@ -690,7 +690,7 @@ class SystemInventoryTest extends TestCase
     public function test_reconcile_clears_a_shortfall_once_and_validates(): void
     {
         $url = "/api/inventory/items/{$this->itemId}/reconcile-stock";
-        $this->assertSame(400, $this->send('POST', $url, ['countedQuantity' => 3], $this->custodian)->status(), 'No discrepancy yet');
+        $this->assertSame(400, $this->send('POST', $url, [], $this->custodian)->status(), 'Nothing to fix and no count given');
         DB::table('inventory_items')->where('id', $this->itemId)->update(['stock_discrepancy' => 2]);
         $this->assertSame(400, $this->send('POST', $url, ['countedQuantity' => -1], $this->custodian)->status());
         $this->assertSame(404, $this->send('POST', '/api/inventory/items/999999/reconcile-stock', [], $this->custodian)->status());
@@ -698,9 +698,33 @@ class SystemInventoryTest extends TestCase
         $res = $this->ok('POST', $url, ['countedQuantity' => 8, 'notes' => 'Counted twice'], $this->custodian);
         $this->assertSame([8, 0], [$res['available'], $res['stockDiscrepancy']]);
         $this->assertSame(['reconcile', -2], [$this->card()[0]['type'], $this->card()[0]['change']]);
-        // A second submit has nothing left to clear.
-        $this->assertSame(400, $this->send('POST', $url, ['countedQuantity' => 8], $this->custodian)->status());
+        // Counting the same number again changes nothing and adds no line.
+        $this->ok('POST', $url, ['countedQuantity' => 8], $this->custodian);
         $this->assertCount(1, $this->card());
+    }
+
+    public function test_import_keeps_donated_pieces_and_last_months_count(): void
+    {
+        $this->ok('POST', '/api/inventory/items/bulk', ['items' => [
+            ['name' => 'Import both', 'category' => 'Knives', 'quantity' => 10, 'donations' => 2, 'eomCount' => 9],
+            ['name' => 'Import plain', 'category' => 'Knives', 'quantity' => 4],
+        ]], $this->admin);
+
+        $this->assertDatabaseHas('inventory_items', ['name' => 'Import both', 'quantity' => 10, 'donations' => 2, 'eom_count' => 9]);
+        $this->assertDatabaseHas('inventory_items', ['name' => 'Import plain', 'quantity' => 4, 'donations' => 0, 'eom_count' => 4]);
+    }
+
+    public function test_any_equipment_can_be_recounted_and_donated_pieces_are_part_of_the_count(): void
+    {
+        DB::table('inventory_items')->where('id', $this->itemId)->update(['quantity' => 12, 'donations' => 4, 'stock_discrepancy' => 0]);
+        $url = "/api/inventory/items/{$this->itemId}/reconcile-stock";
+
+        $res = $this->ok('POST', $url, ['countedQuantity' => 15], $this->custodian);
+        $this->assertSame([15, 11, 4], [$res['available'], $res['quantity'], $res['donations']]);
+        $this->assertSame(['reconcile', -1], [$this->card()[0]['type'], $this->card()[0]['change']]);
+
+        $res = $this->ok('POST', $url, ['countedQuantity' => 2], $this->custodian);
+        $this->assertSame([2, 0, 2], [$res['available'], $res['quantity'], $res['donations']]);
     }
 
     public function test_replayed_adjust_request_is_not_applied_twice(): void

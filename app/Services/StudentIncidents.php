@@ -93,7 +93,7 @@ class StudentIncidents
                 'incidentAt' => $o->incident_date?->toIso8601String(),
                 'dueDate' => $o->due_date?->toIso8601String(),
                 'resolvedAt' => $o->resolution_date?->toIso8601String(),
-                'notes' => $o->incident_notes,
+                'notes' => InventoryVariance::lastRemark($o->incident_notes),
             ]);
 
         $walkIns = collect();
@@ -130,7 +130,7 @@ class StudentIncidents
                         'incidentAt' => ($t->returned_at ?? $t->updated_at)?->toIso8601String(),
                         'dueDate' => $i->due_date?->toIso8601String(),
                         'resolvedAt' => null,
-                        'notes' => $i->inspection_notes ?? $t->notes,
+                        'notes' => InventoryVariance::lastRemark($i->inspection_notes) ?? $t->notes,
                     ];
                 });
         }

@@ -48,6 +48,7 @@ class WalkInTransactionController extends Controller
                 'name' => $i->name,
                 'quantity' => (int) $i->quantity,
                 'category' => $i->category ?? '',
+                'specification' => $i->inventoryItem?->specification,
                 // Photo comes from the inventory item (walk-in lines don't store one).
                 'picture' => $i->inventoryItem?->picture,
                 'inspectionStatus' => $i->inspection_status,

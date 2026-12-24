@@ -601,14 +601,18 @@ class InventoryController extends Controller
         }
 
         $clearedShortfall = (int) ($item->stock_discrepancy ?? 0);
-        if ($clearedShortfall === 0) {
-            return response()->json(['error' => 'This item has no outstanding discrepancy.'], 400);
+        // Any equipment can be recounted; only an empty "fix" has nothing to do.
+        if ($clearedShortfall === 0 && !$request->filled('countedQuantity')) {
+            return response()->json(['error' => 'Type how many pieces you counted on the shelf.'], 400);
         }
 
         $previousQuantity = (int) $item->quantity;
 
         if ($request->filled('countedQuantity')) {
-            StockLedger::setCount($item->id, (int) $request->countedQuantity, null, 'reconcile', [
+            // The count is everything on the shelf, donated pieces included.
+            $counted = (int) $request->countedQuantity;
+            $donated = min((int) $item->donations, $counted);
+            StockLedger::setCount($item->id, $counted - $donated, $donated, 'reconcile', [
                 'reason' => trim('Counted on the shelf. ' . (string) $request->input('notes', '')),
                 'user' => $user,
             ]);
@@ -1107,6 +1111,8 @@ class InventoryController extends Controller
             'items.*.toolsOrEquipment' => 'nullable|string',
             'items.*.picture' => StorageService::imageUrlRules(),
             'items.*.quantity' => 'required|integer|min:0',
+            'items.*.donations' => 'nullable|integer|min:0',
+            'items.*.eomCount' => 'nullable|integer|min:0',
         ]);
 
         if ($validator->fails()) {
@@ -1121,6 +1127,7 @@ class InventoryController extends Controller
         foreach ($request->items as $index => $itemData) {
             try {
                 $qty = (int) ($itemData['quantity'] ?? 0);
+                $donated = (int) ($itemData['donations'] ?? 0);
 
                 $item = InventoryItem::create([
                     'name' => $itemData['name'],
@@ -1130,8 +1137,8 @@ class InventoryController extends Controller
                     'tools_or_equipment' => $itemData['toolsOrEquipment'] ?? '',
                     'picture' => $itemData['picture'] ?? null,
                     'quantity' => $qty,
-                    'donations' => 0,
-                    'eom_count' => $qty,
+                    'donations' => $donated,
+                    'eom_count' => (int) ($itemData['eomCount'] ?? $qty),
                     'created_by' => $user->id,
                 ]);
 
@@ -1298,7 +1305,7 @@ class InventoryController extends Controller
             'deletedByRole' => $d->deleted_by_role,
             'deletedAt' => $d->deleted_at->toIso8601String(),
             'scheduledDeletion' => $d->scheduled_deletion->toIso8601String(),
-            'daysRemaining' => max(0, Carbon::now()->diffInDays($d->scheduled_deletion, false)),
+            'daysRemaining' => max(0, (int) ceil(Carbon::now()->diffInDays($d->scheduled_deletion, false))),
             'reason' => $d->reason
         ]);
 
@@ -1312,7 +1319,7 @@ class InventoryController extends Controller
             'deletedByRole' => $d->deleted_by_role,
             'deletedAt' => $d->deleted_at->toIso8601String(),
             'scheduledDeletion' => $d->scheduled_deletion->toIso8601String(),
-            'daysRemaining' => max(0, Carbon::now()->diffInDays($d->scheduled_deletion, false)),
+            'daysRemaining' => max(0, (int) ceil(Carbon::now()->diffInDays($d->scheduled_deletion, false))),
             'reason' => $d->reason
         ]);
 

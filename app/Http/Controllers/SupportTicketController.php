@@ -17,6 +17,9 @@ use App\Services\StreamService;
 
 class SupportTicketController extends Controller
 {
+    /** Subject the Help page gives a chat opened with "Message a person". */
+    private const PERSON_SUBJECT = 'Direct support request';
+
     /** The support desk answers every ticket: the superadmin and admins. */
     public const DESK_ROLES = ['superadmin', 'admin'];
 
@@ -206,7 +209,8 @@ class SupportTicketController extends Controller
 
         // Ensure last message was not from superadmin
         $lastMsg = $ticket->messages->last();
-        if (!$lastMsg || $lastMsg->sender === 'superadmin') {
+        // A chat opened with "Message a person" waits for a person, not ARIA.
+        if (!$lastMsg || $lastMsg->sender === 'superadmin' || $ticket->subject === self::PERSON_SUBJECT) {
             return response()->json([
                 'success' => true,
                 'message' => 'No AI reply needed',
@@ -289,7 +293,8 @@ class SupportTicketController extends Controller
 
         return response()->json([
             'success' => true,
-            'ticket' => $this->transformTicket($ticket)
+            // load() again: the messages read above do not have ARIA's reply yet.
+            'ticket' => $this->transformTicket($ticket->load('messages'))
         ]);
     }
 

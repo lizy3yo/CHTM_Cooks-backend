@@ -458,7 +458,8 @@ class DonationAndObligationController extends Controller
             'representativeName' => 'required|string|max:255',
             'email' => 'nullable|email|max:255',
             'program' => 'required|in:BSHM,BSTM',
-            'dateDonated' => 'required|date|before_or_equal:today',
+            // Today on the lab's calendar, not the server's UTC one.
+            'dateDonated' => 'required|date|before_or_equal:' . \Carbon\Carbon::today('Asia/Manila')->toDateString(),
             'orNumber' => 'nullable|string|max:50',
             'declaredTotal' => 'nullable|numeric|min:0|max:9999999999',
             'notes' => 'nullable|string|max:2000',
@@ -857,7 +858,8 @@ class DonationAndObligationController extends Controller
             'resolutionNotes' => $ob->resolution_notes,
             'paymentReference' => $ob->payment_reference,
             'incidentDate' => $ob->incident_date->toIso8601String(),
-            'incidentNotes' => $ob->incident_notes,
+            // Only what the custodian wrote; the names, date and counts are shown on their own.
+            'incidentNotes' => InventoryVariance::lastRemark($ob->incident_notes),
             'dueDate' => $ob->due_date ? $ob->due_date->toIso8601String() : null,
             'createdAt' => $ob->created_at->toIso8601String(),
             'updatedAt' => $ob->updated_at->toIso8601String(),
@@ -871,7 +873,7 @@ class DonationAndObligationController extends Controller
                 'totalValue' => $e->total_value,
                 'oldValue' => $e->old_value,
                 'newValue' => $e->new_value,
-                'note' => $e->note,
+                'note' => $e->type === 'opened' ? InventoryVariance::lastRemark($e->note) : $e->note,
                 'reference' => $e->reference,
                 'photoUrl' => $e->photo_url,
                 'createdAt' => $e->created_at?->toIso8601String(),

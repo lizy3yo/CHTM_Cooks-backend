@@ -126,6 +126,43 @@ class OneRequestAndBookingWindowTest extends TestCase
         ]);
     }
 
+    public function test_the_picked_time_is_the_labs_own_clock(): void
+    {
+        $this->enroll();
+        $day = Carbon::today('Asia/Manila')->addDays(2)->format('Y-m-d');
+
+        // Exactly what the form sends: no time zone.
+        $res = $this->postJson('/api/borrow-requests', $this->encrypt([
+            'classCodeId' => $this->classCodeId,
+            'purpose' => 'Lab',
+            'borrowDate' => "{$day}T08:00:00",
+            'returnDate' => "{$day}T17:00:00",
+            'items' => [['itemId' => $this->itemId, 'quantity' => 1]],
+        ]), $this->auth($this->student));
+
+        $res->assertStatus(201);
+        $saved = BorrowRequest::latest('id')->first();
+        $this->assertSame("{$day} 08:00", $saved->borrow_date->timezone('Asia/Manila')->format('Y-m-d H:i'));
+        $this->assertSame("{$day} 17:00", $saved->return_date->timezone('Asia/Manila')->format('Y-m-d H:i'));
+        $this->assertTrue(Carbon::parse($this->decrypt($res)['returnDate'])->equalTo(Carbon::parse("{$day} 17:00", 'Asia/Manila')));
+    }
+
+    public function test_a_refused_form_says_why(): void
+    {
+        $this->enroll();
+        $res = $this->postJson('/api/borrow-requests', $this->encrypt([
+            'classCodeId' => $this->classCodeId,
+            'borrowDate' => now('Asia/Manila')->addDays(2)->format('Y-m-d') . 'T08:00:00',
+            'returnDate' => now('Asia/Manila')->addDays(2)->format('Y-m-d') . 'T17:00:00',
+            'items' => [['itemId' => $this->itemId, 'quantity' => 1]],
+        ]), $this->auth($this->student));
+
+        $res->assertStatus(400);
+        $body = $this->decrypt($res);
+        $this->assertSame('The purpose field is required.', $body['error']);
+        $this->assertArrayHasKey('purpose', $body['details']);
+    }
+
     public function test_borrowed_request_blocks_a_new_one_until_returned(): void
     {
         $this->enroll();

@@ -73,6 +73,8 @@ class BorrowRequestController extends Controller
                 'name' => $item->name,
                 'quantity' => (int) $item->quantity,
                 'category' => $item->category,
+                // The size: several pieces of equipment share one name.
+                'specification' => self::sizeOf((int) $item->item_id),
                 'picture' => $item->picture,
                 'inspection' => $inspection
             ];
@@ -115,6 +117,18 @@ class BorrowRequestController extends Controller
             'createdAt' => $req->created_at->toIso8601String(),
             'updatedAt' => $req->updated_at->toIso8601String(),
         ];
+    }
+
+    /** Sizes by equipment id, read once per request (lists hold up to 1000 requests). */
+    private static function sizeOf(int $itemId): ?string
+    {
+        $sizes = app()->bound('request.equipment-sizes') ? app('request.equipment-sizes') : null;
+        if ($sizes === null) {
+            $sizes = InventoryItem::withTrashed()->pluck('specification', 'id');
+            app()->instance('request.equipment-sizes', $sizes);
+        }
+
+        return $sizes[$itemId] ?? null;
     }
 
     private static ?bool $hasInspectionDetail = null;
@@ -472,7 +486,9 @@ class BorrowRequestController extends Controller
         // student from submitting again.
         $requestedIds = collect($request->items)->pluck('itemId')->map(fn ($id) => (int) $id)->all();
         $inventory = InventoryItem::whereIn('id', $requestedIds)->get();
-        $bookedDate = Carbon::parse($request->borrowDate)->toDateString();
+        $pickupAt = self::labTime($request->borrowDate);
+        $returnAt = self::labTime($request->returnDate);
+        $bookedDate = $pickupAt->toDateString();
 
         $shortfall = $this->requestedItemsShortfall($request->items, $inventory, $bookedDate);
         if ($shortfall) {
@@ -485,8 +501,8 @@ class BorrowRequestController extends Controller
             'class_code_id' => $request->classCodeId,
             'purpose' => $request->purpose,
             'usage_location' => $request->usageLocation ?? 'school',
-            'borrow_date' => Carbon::parse($request->borrowDate),
-            'return_date' => Carbon::parse($request->returnDate),
+            'borrow_date' => $pickupAt->copy()->utc(),
+            'return_date' => $returnAt->copy()->utc(),
             'status' => 'pending_instructor',
             'created_by' => $user->id,
         ]);
@@ -529,6 +545,16 @@ class BorrowRequestController extends Controller
         $latest = $today->copy()->addDays(max(2, $ahead))->endOfDay();
 
         return [$earliest, $latest];
+    }
+
+    /**
+     * The moment the student picked, on the lab's clock. The form sends "8:00"
+     * with no time zone, which means 8:00 AM in the lab (Manila), not on the
+     * server's UTC clock. A value that names its own zone keeps it.
+     */
+    private static function labTime(string $value): Carbon
+    {
+        return Carbon::parse($value, 'Asia/Manila')->timezone('Asia/Manila');
     }
 
     /**
