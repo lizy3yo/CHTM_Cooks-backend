@@ -619,7 +619,7 @@ class SystemAccountsAndOpsTest extends TestCase
         $this->send('PATCH', '/api/borrow-settings', ['maxAdvanceDays' => -1], $this->custodian)->assertStatus(400);
         $this->send('PATCH', '/api/borrow-settings', ['maxStandardDays' => 'lots'], $this->custodian)->assertStatus(400);
         $this->send('PATCH', '/api/borrow-settings', ['allowedExtendedReasons' => 'one'], $this->custodian)->assertStatus(400);
-        $this->assertSame(7, $this->read('/api/borrow-settings', $this->custodian)['maxAdvanceDays']);
+        $this->assertSame(3, $this->read('/api/borrow-settings', $this->custodian)['maxAdvanceDays']);
     }
 
     public function test_changing_max_advance_days_changes_the_booking_window(): void
@@ -628,7 +628,7 @@ class SystemAccountsAndOpsTest extends TestCase
         $in5 = $today->copy()->addDays(5)->toDateString();
         $in9 = $today->copy()->addDays(9)->toDateString();
 
-        // Default 7: day 9 refused.
+        // Default 3: day 9 refused.
         $this->send('POST', '/api/borrow-requests', $this->createRequestBody($this->classA, $in9), $this->studentA)->assertStatus(400);
 
         $this->send('PATCH', '/api/borrow-settings', ['maxAdvanceDays' => 10], $this->admin)->assertStatus(200);

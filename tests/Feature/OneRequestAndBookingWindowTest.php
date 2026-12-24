@@ -12,7 +12,7 @@ use Tests\TestCase;
 
 /**
  * Students keep one request at a time (a borrowed request still counts), and
- * book from the day after tomorrow up to the max-advance setting (7 days).
+ * book from the day after tomorrow or the day after that (max-advance setting, 3 days).
  */
 class OneRequestAndBookingWindowTest extends TestCase
 {
@@ -151,12 +151,12 @@ class OneRequestAndBookingWindowTest extends TestCase
         }
     }
 
-    public function test_booking_window_runs_from_day_after_tomorrow_to_seven_days(): void
+    public function test_booking_window_is_the_day_after_tomorrow_and_the_next(): void
     {
         $this->enroll();
 
         $this->assertNotSame(201, $this->submit(Carbon::tomorrow('Asia/Manila'))->status(), 'tomorrow is too soon');
-        $this->assertNotSame(201, $this->submit(Carbon::today('Asia/Manila')->addDays(8))->status(), 'eight days is too far');
-        $this->submit(Carbon::today('Asia/Manila')->addDays(7))->assertStatus(201);
+        $this->assertNotSame(201, $this->submit(Carbon::today('Asia/Manila')->addDays(4))->status(), 'four days is too far');
+        $this->submit(Carbon::today('Asia/Manila')->addDays(3))->assertStatus(201);
     }
 }
