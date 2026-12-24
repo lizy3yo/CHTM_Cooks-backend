@@ -4,6 +4,30 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.13] - 2026-12-25
+
+### Added
+- Request, walk-in and return lines carry the equipment's size
+  (`specification`), so same-name equipment can be told apart.
+
+### Changed
+- A refused form answers with the first real reason instead of
+  "Validation failed".
+- Notifications and emails say "declined" and "approved" without naming
+  the instructor, because an admin can decide too.
+
+### Fixed
+- Request pickup and return times are read as Philippine time. They were
+  saved 8 hours late.
+- "Fix the count" works for any equipment, and no longer counts donated
+  pieces twice.
+- Importing equipment keeps donated pieces and last month's count.
+- A donation dated today is accepted before 8 AM.
+- Recently deleted shows whole days left.
+- "Message a person" in support chat is no longer answered by ARIA, and
+  ARIA's reply comes back with the message it answers.
+- Replacement cases show the custodian's own words, not computer text.
+
 ## [2.0.10] - 2026-12-24
 
 ### Added
