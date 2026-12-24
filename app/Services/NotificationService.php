@@ -12,7 +12,7 @@ class NotificationService
 {
     private static $STATUS_LABELS = [
         'pending_instructor' => 'Under Review',
-        'approved_instructor' => 'Instructor Approved',
+        'approved_instructor' => 'Approved',
         'ready_for_pickup' => 'Ready for Pickup',
         'borrowed' => 'Borrowed',
         'pending_return' => 'Pending Return',
@@ -20,7 +20,7 @@ class NotificationService
         'resolved' => 'Resolved',
         'returned' => 'Returned',
         'cancelled' => 'Cancelled',
-        'rejected' => 'Rejected',
+        'rejected' => 'Declined',
         'pending_appeal' => 'Appeal Submitted',
         'expired' => 'Expired — Not Picked Up'
     ];
@@ -97,9 +97,9 @@ class NotificationService
             case 'approved':
                 if ($role === 'student') {
                     return [
-                        'title' => "Instructor approved request ({$code})",
+                        'title' => "Request approved ({$code})",
                         'message' => "Your request has been approved and will be prepared for pickup.",
-                        'emailSummary' => "Your request was approved by the instructor and forwarded for preparation."
+                        'emailSummary' => "Your request was approved and is being prepared."
                     ];
                 }
                 return [
@@ -109,9 +109,9 @@ class NotificationService
                 ];
             case 'rejected':
                 return [
-                    'title' => "Request rejected ({$code})",
-                    'message' => "This request was rejected. Open details to review the reason.",
-                    'emailSummary' => "The request was rejected. Please review the reason in your portal."
+                    'title' => "Request declined ({$code})",
+                    'message' => "This request was declined. Open details to review the reason.",
+                    'emailSummary' => "The request was declined. Please review the reason in your portal."
                 ];
             case 'ready_for_pickup':
                 if ($role === 'student') {
@@ -225,8 +225,8 @@ class NotificationService
                 }
                 return [
                     'title' => "Student appeal requires review ({$code})",
-                    'message' => "A student has appealed a rejected request. Please review the appeal.",
-                    'emailSummary' => "A student has submitted an appeal for a rejected borrow request."
+                    'message' => "A student has appealed a declined request. Please review the appeal.",
+                    'emailSummary' => "A student has submitted an appeal for a declined borrow request."
                 ];
             default:
                 return [

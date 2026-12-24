@@ -525,7 +525,7 @@ class InventoryVariance
     }
 
     /** The custodian's own words from a formatted incident note. */
-    private static function lastRemark(?string $notes): ?string
+    public static function lastRemark(?string $notes): ?string
     {
         if (!$notes) {
             return null;

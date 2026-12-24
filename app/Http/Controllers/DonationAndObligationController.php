@@ -458,7 +458,8 @@ class DonationAndObligationController extends Controller
             'representativeName' => 'required|string|max:255',
             'email' => 'nullable|email|max:255',
             'program' => 'required|in:BSHM,BSTM',
-            'dateDonated' => 'required|date|before_or_equal:today',
+            // Today on the lab's calendar, not the server's UTC one.
+            'dateDonated' => 'required|date|before_or_equal:' . \Carbon\Carbon::today('Asia/Manila')->toDateString(),
             'orNumber' => 'nullable|string|max:50',
             'declaredTotal' => 'nullable|numeric|min:0|max:9999999999',
             'notes' => 'nullable|string|max:2000',
@@ -471,10 +472,12 @@ class DonationAndObligationController extends Controller
             'items.*.unit' => 'nullable|string|max:50',
             'items.*.category' => 'nullable|string|max:255',
             'items.*.toolsOrEquipment' => 'nullable|in:Tools,Equipment',
+            'items.*.picture' => array_merge(\App\Services\StorageService::imageUrlRules(), ['max:255']),
         ], [], [
             'representativeName' => 'representative', 'dateDonated' => 'date donated',
             'orNumber' => 'OR number', 'declaredTotal' => 'total value',
             'items.*.itemName' => 'item name', 'items.*.quantity' => 'quantity', 'items.*.unitCost' => 'value',
+            'items.*.picture' => 'photo',
         ]);
 
         if ($validator->fails()) {
@@ -545,6 +548,7 @@ class DonationAndObligationController extends Controller
 
                 $item = InventoryItem::where('archived', false)
                     ->whereRaw('LOWER(name) = ?', [mb_strtolower($name)])
+                    ->orderBy('id')
                     ->first();
 
                 if ($item) {
@@ -553,6 +557,10 @@ class DonationAndObligationController extends Controller
                         'reason' => 'Donation received',
                         'sourceType' => 'donation',
                     ]);
+                    // A photo is only added where there is none; it never replaces one.
+                    if (!$item->picture && !empty($row['picture'])) {
+                        InventoryItem::whereKey($item->id)->update(['picture' => $row['picture']]);
+                    }
                     if ($baselineFollows) {
                         $item->increment('eom_count', $quantity);
                     }
@@ -569,6 +577,7 @@ class DonationAndObligationController extends Controller
                         'category' => $category->name,
                         'category_id' => $category->id,
                         'tools_or_equipment' => $type,
+                        'picture' => $row['picture'] ?? null,
                         'quantity' => 0,
                         'unit_price' => $unitCost,
                         'donations' => $quantity,
@@ -857,7 +866,8 @@ class DonationAndObligationController extends Controller
             'resolutionNotes' => $ob->resolution_notes,
             'paymentReference' => $ob->payment_reference,
             'incidentDate' => $ob->incident_date->toIso8601String(),
-            'incidentNotes' => $ob->incident_notes,
+            // Only what the custodian wrote; the names, date and counts are shown on their own.
+            'incidentNotes' => InventoryVariance::lastRemark($ob->incident_notes),
             'dueDate' => $ob->due_date ? $ob->due_date->toIso8601String() : null,
             'createdAt' => $ob->created_at->toIso8601String(),
             'updatedAt' => $ob->updated_at->toIso8601String(),
@@ -871,7 +881,7 @@ class DonationAndObligationController extends Controller
                 'totalValue' => $e->total_value,
                 'oldValue' => $e->old_value,
                 'newValue' => $e->new_value,
-                'note' => $e->note,
+                'note' => $e->type === 'opened' ? InventoryVariance::lastRemark($e->note) : $e->note,
                 'reference' => $e->reference,
                 'photoUrl' => $e->photo_url,
                 'createdAt' => $e->created_at?->toIso8601String(),

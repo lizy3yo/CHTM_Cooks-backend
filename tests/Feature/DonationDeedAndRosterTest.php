@@ -7,6 +7,7 @@ use App\Models\Donation;
 use App\Models\DonationDeed;
 use App\Models\InventoryItem;
 use App\Models\User;
+use App\Services\StorageService;
 use Database\Seeders\RealDataSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -109,6 +110,34 @@ class DonationDeedAndRosterTest extends TestCase
         $line = Donation::where('item_name', 'Frying Pan')->first();
         $this->assertSame('pending', $line->deed_status);
         $this->assertEquals(600, $line->unit_cost);
+    }
+
+    public function test_a_deed_photo_goes_to_equipment_without_one(): void
+    {
+        $custodian = $this->user('custodian');
+        $prefix = StorageService::cloudinaryUrlPrefix() ?: "https://res.cloudinary.com/testcloud/";
+        $photo = fn (string $name) => $prefix . "image/upload/v1/chtm_cooks/{$name}.jpg";
+        $make = fn (string $name, ?string $picture) => InventoryItem::create([
+            'name' => $name, 'category' => 'Tools', 'tools_or_equipment' => 'Tools', 'picture' => $picture,
+            'quantity' => 1, 'eom_count' => 1, 'created_by' => $custodian->id,
+        ]);
+        $withPhoto = $make('Wok', $photo('old'));
+        $without = $make('Ladle', null);
+
+        $this->send('POST', '/api/donations/deeds', $this->deedPayload(['items' => [
+            ['itemName' => 'Frying Pan', 'quantity' => 1, 'picture' => $photo('pan')],
+            ['itemName' => 'wok', 'quantity' => 1, 'picture' => $photo('new')],
+            ['itemName' => 'Ladle', 'quantity' => 1, 'picture' => $photo('ladle')],
+        ]]), $this->auth($custodian))->assertStatus(201);
+
+        $this->assertSame($photo('pan'), InventoryItem::where('name', 'Frying Pan')->value('picture'));
+        $this->assertSame($photo('old'), $withPhoto->refresh()->picture, 'an existing photo is never replaced');
+        $this->assertSame($photo('ladle'), $without->refresh()->picture);
+        $this->assertSame(1, $without->donations);
+
+        $this->send('POST', '/api/donations/deeds', $this->deedPayload(['items' => [
+            ['itemName' => 'Tray', 'quantity' => 1, 'picture' => 'javascript:alert(1)'],
+        ]]), $this->auth($custodian))->assertStatus(400);
     }
 
     public function test_a_receipt_only_deed_records_the_amount_without_touching_stock(): void
