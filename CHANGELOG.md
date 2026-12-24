@@ -4,6 +4,13 @@ All notable changes to the CHTM Cooks backend API are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.14] - 2026-12-25
+
+### Added
+- A deed of donation can carry a photo for each piece of equipment. It is
+  saved on new equipment and on equipment without a photo, and never
+  replaces one.
+
 ## [2.0.13] - 2026-12-25
 
 ### Added
