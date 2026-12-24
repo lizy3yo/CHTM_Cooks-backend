@@ -22,6 +22,13 @@ use Illuminate\Support\Collection;
 
 class AnalyticsReportController extends Controller
 {
+    /**
+     * Times are stored in UTC; the lab works in Philippine time. The per-day
+     * and busiest-hours charts count in this zone, so a request made at 9 AM
+     * shows at 9 AM on the day it was made.
+     */
+    public const LOCAL_TIMEZONE = 'Asia/Manila';
+
     private ?\Illuminate\Support\Collection $itemPictures = null;
 
     /** Current photo of an inventory item, so report details can show it. */
@@ -309,7 +316,7 @@ class AnalyticsReportController extends Controller
     private function buildRequestsOverTime(\Illuminate\Database\Eloquent\Collection $requests): array
     {
         $requestsOverTime = [];
-        $timelineGroup = $requests->groupBy(fn($r) => $r->created_at->format('Y-m-d'));
+        $timelineGroup = $requests->groupBy(fn($r) => $r->created_at->copy()->setTimezone(self::LOCAL_TIMEZONE)->format('Y-m-d'));
         foreach ($timelineGroup as $date => $group) {
             $requestsOverTime[] = [
                 'date' => $date,
@@ -341,8 +348,9 @@ class AnalyticsReportController extends Controller
         $peakHeatmap = [];
         $heatmapCounts = [];
         foreach ($requests as $r) {
-            $day = $r->created_at->dayOfWeek + 1; // 1 = Sun, 7 = Sat
-            $hour = $r->created_at->hour;
+            $at = $r->created_at->copy()->setTimezone(self::LOCAL_TIMEZONE);
+            $day = $at->dayOfWeek + 1; // 1 = Sun, 7 = Sat
+            $hour = $at->hour;
             $key = "{$day}-{$hour}";
             $heatmapCounts[$key] = ($heatmapCounts[$key] ?? 0) + 1;
         }

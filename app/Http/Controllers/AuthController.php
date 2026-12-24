@@ -179,7 +179,7 @@ class AuthController extends Controller
 
         // Two-step sign-in (Security page): the password alone is not enough;
         // the sign-in finishes in verifyTwoFactor once the emailed code is entered.
-        if (TwoFactor::required()) {
+        if (TwoFactor::required($user)) {
             return TwoFactor::begin($user, $request, (bool) $request->rememberMe);
         }
 
@@ -642,9 +642,10 @@ class AuthController extends Controller
         $request->validate(['email' => 'required|email']);
         $email = strtolower(trim($request->email));
 
-        // The same answer whether or not the account exists.
+        // The same answer whether or not the account exists. The base staff
+        // accounts get no link: whoever owns that inbox could take them over.
         $user = User::where('email', $email)->first();
-        if ($user) {
+        if ($user && !User::isBaseStaffEmail($email)) {
             $token = Str::random(40);
             $user->password_reset_token = self::hashToken($token);
             $user->password_reset_expires = Carbon::now()->addHours(1);

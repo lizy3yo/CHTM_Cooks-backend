@@ -274,9 +274,10 @@ class BorrowRequestController extends Controller
         return in_array($user->role, ['superadmin', 'admin'], true) || $this->isResponsibleInstructor($user, $req);
     }
 
+    /** The student who sent it, or an admin or superadmin for any request. */
     private function canCancel($user, BorrowRequest $req): bool
     {
-        return $user->role === 'superadmin' || $this->isOwner($user, $req);
+        return in_array($user->role, ['superadmin', 'admin'], true) || $this->isOwner($user, $req);
     }
 
     private function canReturn($user, BorrowRequest $req): bool

@@ -4,8 +4,15 @@ namespace App\Providers;
 
 use App\Helpers\ClientIp;
 use App\Http\Middleware\JwtAuthenticate;
+use App\Mail\BrevoTransport;
+use App\Mail\GmailApiTransport;
+use App\Models\User;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
+use Illuminate\Mail\Events\MessageSending;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 
@@ -25,6 +32,28 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->defineRateLimiters();
+        $this->neverEmailBaseStaffAccounts();
+        Mail::extend('brevo', fn () => new BrevoTransport((string) config('services.brevo.key')));
+        Mail::extend('gmail', fn () => new GmailApiTransport(
+            (string) config('services.gmail.client_id'),
+            (string) config('services.gmail.client_secret'),
+            (string) config('services.gmail.refresh_token'),
+        ));
+    }
+
+    /** Cancels any email to a base staff address, whichever code sends it. */
+    private function neverEmailBaseStaffAccounts(): void
+    {
+        Event::listen(MessageSending::class, function (MessageSending $event) {
+            $message = $event->message;
+            foreach ([...$message->getTo(), ...$message->getCc(), ...$message->getBcc()] as $address) {
+                if (User::isBaseStaffEmail($address->getAddress())) {
+                    Log::info("Email not sent: {$address->getAddress()} is a base staff account, which is never emailed.");
+                    return false;
+                }
+            }
+            return null;
+        });
     }
 
     /**
