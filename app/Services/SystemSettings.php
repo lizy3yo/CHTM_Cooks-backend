@@ -17,6 +17,8 @@ class SystemSettings
 {
     public const SECURITY = 'security';
     public const BORROWING = 'borrowing';
+    /** When sample data was switched on and activity last reset, and by whom. */
+    public const DATA = 'data';
 
     private const CACHE_SECONDS = 60;
 
@@ -40,6 +42,12 @@ class SystemSettings
                 'requireExtendedApproval' => true,
                 'maxExtendedItemsPerStudent' => 5,
                 'allowedExtendedReasons' => [],
+            ],
+            self::DATA => [
+                'sampleLoadedAt' => null,
+                'sampleLoadedBy' => null,
+                'resetAt' => null,
+                'resetBy' => null,
             ],
             default => [],
         };

@@ -205,7 +205,12 @@ class SecurityAuditController extends Controller
     public function getBorrowSettings()
     {
         $settings = SystemSettings::get(SystemSettings::BORROWING);
-        return response()->json(['id' => SystemSettings::BORROWING] + $settings['value'] + ['updatedAt' => $settings['updatedAt']]);
+        return response()->json(['id' => SystemSettings::BORROWING] + $settings['value'] + [
+            'updatedAt' => $settings['updatedAt'],
+            // Confidential requests live in each browser; Transactions drops
+            // the ones logged before the last reset.
+            'dataResetAt' => SystemSettings::get(SystemSettings::DATA)['value']['resetAt'],
+        ]);
     }
 
     public function updateBorrowSettings(Request $request)

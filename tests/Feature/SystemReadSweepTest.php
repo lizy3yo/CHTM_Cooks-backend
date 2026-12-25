@@ -456,6 +456,8 @@ class SystemReadSweepTest extends TestCase
                 ['reports/student-incidents/{B1}', "reports/student-incidents/{$this->stuB1->id}", $this->rule('deny', 'deny', 'ok', 'ok', 'ok')],
             ],
             'security/audit', 'security/failed-logins', 'security/sessions', 'security/settings',
+            'system-data', 'system-data/reset-preview' => [[$uri, $uri, $SUPER]],
+            'system-data/backup/{table}' => [['system-data/backup/{table}', 'system-data/backup/borrow_requests', $SUPER]],
             'auth/audit-events', 'audit/request-events' => [[$uri, $uri, $SUPER], [$uri . '?page=1&limit=20', $uri . '?page=1&limit=20', $SUPER]],
             'users' => [
                 [$uri, $uri, $STAFF],
