@@ -381,12 +381,14 @@ class AnalyticsReportController extends Controller
                 $totalApprovalHours += $r->approved_at->diffInHours($r->created_at, true);
                 $approvalCount++;
             }
-            if ($r->released_at && $r->approved_at) {
-                $totalReleaseHours += $r->released_at->diffInHours($r->approved_at, true);
+            // Both steps meet at the pickup itself, not at when it was made
+            // ready: that is often the day before.
+            if ($r->picked_up_at && $r->approved_at) {
+                $totalReleaseHours += $r->picked_up_at->diffInHours($r->approved_at, true);
                 $releaseCount++;
             }
-            if ($r->returned_at && $r->released_at) {
-                $totalReturnHours += $r->returned_at->diffInHours($r->released_at, true);
+            if ($r->returned_at && $r->picked_up_at) {
+                $totalReturnHours += $r->returned_at->diffInHours($r->picked_up_at, true);
                 $returnCount++;
             }
         }
