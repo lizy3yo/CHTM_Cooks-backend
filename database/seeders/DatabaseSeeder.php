@@ -71,8 +71,8 @@ class DatabaseSeeder extends Seeder
             'trust_score' => 100,
         ]);
 
-        // 6. The college's real records (students, lab classes, deeds of donation)
-        //    plus sample activity. Opt-in so production only gets it when
+        // 6. The college's real records (students, lab classes, deeds of donation).
+        //    Opt-in so production only gets them when
         //    SEED_REAL_DATA=true (SEED_DEMO_DATA is the older name of the flag).
         if (filter_var(env('SEED_REAL_DATA', env('SEED_DEMO_DATA', false)), FILTER_VALIDATE_BOOLEAN)) {
             $this->call(RealDataSeeder::class);
