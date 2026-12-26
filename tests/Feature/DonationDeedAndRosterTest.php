@@ -266,11 +266,10 @@ class DonationDeedAndRosterTest extends TestCase
         $this->assertSame(6, (clone $students)->where('is_active', false)->count());
         $this->assertSame(9, DB::table('courses')->count());
         $this->assertSame(53, DB::table('class_codes')->count());
-        // 10 real deeds (20 lines) and 4 recent samples (8 lines).
-        $this->assertSame(14, DonationDeed::count());
-        $this->assertSame(28, Donation::count());
-        $this->assertSame(4, DonationDeed::where('notes', 'like', 'Sample record%')->count());
-        $this->assertSame(12, DB::table('inventory_history')->where('ip_address', 'sample-data')->count());
+        // The 10 real deeds (20 lines), and no samples: those have their own switch.
+        $this->assertSame(10, DonationDeed::count());
+        $this->assertSame(20, Donation::count());
+        $this->assertSame(0, DB::table('inventory_history')->count());
         $this->assertSame(0, InventoryItem::where('quantity', '<', 0)->count());
 
         // The inventory export, filed under Tools or Equipment and nothing else.
@@ -282,14 +281,10 @@ class DonationDeedAndRosterTest extends TestCase
         $this->assertTrue($plate->is_required);
         $items = InventoryItem::count();
 
-        // Sample activity: three completed requests per class, two in progress at each stage.
-        $this->assertSame(53 * 3, DB::table('borrow_requests')->whereIn('status', ['returned', 'resolved'])->count());
-        foreach (['pending_instructor', 'approved_instructor', 'borrowed'] as $stage) {
-            $this->assertSame(2, DB::table('borrow_requests')->where('status', $stage)->count(), $stage);
+        // No activity is loaded with the real records.
+        foreach (['borrow_requests', 'walk_in_transactions', 'replacement_obligations', 'sample_records'] as $table) {
+            $this->assertSame(0, DB::table($table)->count(), $table);
         }
-        $this->assertSame(0, DB::table('replacement_obligations')->where('status', 'pending')->count());
-        $this->assertGreaterThan(0, DB::table('replacement_obligations')->where('status', 'replaced')->count());
-        $requests = DB::table('borrow_requests')->count();
         $onShelf = InventoryItem::sum('quantity');
 
         $first = User::where('email', '202610221@gordoncollege.edu.ph')->first();
@@ -308,10 +303,9 @@ class DonationDeedAndRosterTest extends TestCase
         $this->seed(RealDataSeeder::class);
 
         $this->assertSame(845, User::where('role', 'student')->whereNotNull('student_number')->count());
-        $this->assertSame(28, Donation::count());
-        $this->assertSame(12, DB::table('inventory_history')->where('ip_address', 'sample-data')->count());
+        $this->assertSame(20, Donation::count());
         $this->assertSame($items, InventoryItem::count());
-        $this->assertSame($requests, DB::table('borrow_requests')->count());
+        $this->assertSame(0, DB::table('borrow_requests')->count());
         $this->assertEquals($onShelf, InventoryItem::sum('quantity'));
         $this->assertEquals($stock, InventoryItem::sum('donations'));
         $this->assertTrue(Hash::check('MyOwn#12345', $first->fresh()->password));

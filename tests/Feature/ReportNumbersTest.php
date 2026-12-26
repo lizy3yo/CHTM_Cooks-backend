@@ -74,7 +74,7 @@ class ReportNumbersTest extends TestCase
         ]);
         DB::table('borrow_requests')->where('id', $req->id)->update([
             'created_at' => $times['created'], 'approved_at' => $times['approved'] ?? null,
-            'released_at' => $times['released'] ?? null, 'returned_at' => $times['returned'] ?? null,
+            'released_at' => $times['released'] ?? null, 'picked_up_at' => $times['pickedUp'] ?? null, 'returned_at' => $times['returned'] ?? null,
         ]);
         DB::table('borrow_request_items')->insert([
             'borrow_request_id' => $req->id, 'item_id' => $this->itemId, 'name' => $item,
@@ -93,6 +93,7 @@ class ReportNumbersTest extends TestCase
         $base = Carbon::now()->subDays(6)->startOfHour();
         $this->request([
             'created' => $base, 'approved' => $base->copy()->addDay(), 'released' => $base->copy()->addDays(2),
+            'pickedUp' => $base->copy()->addDays(2)->addHours(6),
             'due' => $base->copy()->addDays(3), 'returned' => $base->copy()->addDays(4),
         ]);
         $from = $base->copy()->subDay()->toDateString();
@@ -100,8 +101,8 @@ class ReportNumbersTest extends TestCase
 
         $t = $r['borrowRequests']['turnaround'];
         $this->assertEquals(24, $t['avgApprovalHours']);
-        $this->assertEquals(24, $t['avgReleaseHours']);
-        $this->assertEquals(48, $t['avgReturnHours']);
+        $this->assertEquals(30, $t['avgReleaseHours'], 'counted to pickup, not to when it was made ready');
+        $this->assertEquals(42, $t['avgReturnHours'], 'counted from pickup, not from when it was made ready');
 
         $byClass = $r['borrowRequests']['byClass'];
         $this->assertSame('CK-101 - A', $byClass[0]['label']);

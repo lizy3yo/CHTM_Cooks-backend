@@ -22,6 +22,7 @@ use App\Http\Controllers\InventoryReportsController;
 use App\Http\Controllers\DataImportController;
 use App\Http\Controllers\SecurityAuditController;
 use App\Http\Controllers\RoleDashboardController;
+use App\Http\Controllers\SystemDataController;
 
 Route::prefix('auth')->group(function () {
     // Rate limits: see AppServiceProvider::defineRateLimiters().
@@ -264,6 +265,16 @@ Route::middleware('jwt.auth:superadmin')->group(function () {
     Route::delete('/security/failed-logins', [SecurityAuditController::class, 'clearFailedLogins']);
     Route::get('/auth/audit-events', [SecurityAuditController::class, 'getAuthEvents']);
     Route::get('/audit/request-events', [SecurityAuditController::class, 'getRequestEvents']);
+});
+
+// Sample data and reset (superadmin Settings).
+Route::middleware('jwt.auth:superadmin')->prefix('system-data')->group(function () {
+    Route::get('/', [SystemDataController::class, 'status']);
+    Route::post('/sample', [SystemDataController::class, 'sampleOn']);
+    Route::delete('/sample', [SystemDataController::class, 'sampleOff']);
+    Route::get('/reset-preview', [SystemDataController::class, 'resetPreview']);
+    Route::get('/backup/{table}', [SystemDataController::class, 'backup']);
+    Route::post('/reset', [SystemDataController::class, 'reset']);
 });
 
 // Role dashboards: read-only figures no other endpoint provides, one per role.
