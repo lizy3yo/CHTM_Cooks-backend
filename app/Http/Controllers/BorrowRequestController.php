@@ -459,6 +459,31 @@ class BorrowRequestController extends Controller
             return $invalid;
         }
 
+        // The student's row is locked first, so two submits at the same moment
+        // (a double click, two tabs) are checked one after the other and only
+        // one becomes the open request.
+        $result = DB::transaction(function () use ($request, $user) {
+            User::whereKey($user->id)->lockForUpdate()->first();
+            return $this->storeRequest($request, $user);
+        });
+        if ($result instanceof \Illuminate\Http\JsonResponse) {
+            return $result;
+        }
+
+        BorrowRequestEvent::record($result, 'submitted', $user);
+
+        // Send notifications
+        NotificationService::notifyBorrowRequestLifecycle($result, 'submitted');
+
+        return response()->json($this->transformBorrowRequest($result), 201);
+    }
+
+    /**
+     * The checks and writes of create(), run while the student's row is
+     * locked. Returns the new request, or the response that refuses it.
+     */
+    private function storeRequest(Request $request, User $user): BorrowRequest|\Illuminate\Http\JsonResponse
+    {
         $blocked = $this->borrowingBlockedResponse($user);
         if ($blocked) {
             return $blocked;
@@ -475,6 +500,9 @@ class BorrowRequestController extends Controller
 
         // Get class instructors to route the request to
         $class = ClassCode::with('instructors')->find($request->classCodeId);
+        if (!$class->is_active || $class->is_archived) {
+            return response()->json(['error' => 'This class is closed, so it no longer takes equipment requests.', 'code' => 'CLASS_CLOSED'], 403);
+        }
         $instructorId = $class->instructors->first()?->id;
 
         // Availability is judged against the booked day, not today's shelf count:
@@ -521,12 +549,26 @@ class BorrowRequestController extends Controller
             ]);
         }
 
-        BorrowRequestEvent::record($borrowRequest, 'submitted', $user);
+        return $borrowRequest;
+    }
 
-        // Send notifications
-        NotificationService::notifyBorrowRequestLifecycle($borrowRequest, 'submitted');
-
-        return response()->json($this->transformBorrowRequest($borrowRequest), 201);
+    /**
+     * Moves a request to its next step while its row is locked, so a double
+     * click or two people acting at once does the step (and sends its emails)
+     * only once. Returns the refusal when the request is no longer at a stage
+     * this step starts from; otherwise $req is the saved request.
+     */
+    private function advance(BorrowRequest &$req, array $from, string $doing, callable $change): ?\Illuminate\Http\JsonResponse
+    {
+        return DB::transaction(function () use (&$req, $from, $doing, $change) {
+            $req = BorrowRequest::lockForUpdate()->find($req->id);
+            if ($wrong = $this->wrongStage($req, $from, $doing)) {
+                return $wrong;
+            }
+            $change($req);
+            $req->save();
+            return null;
+        });
     }
 
     /**
@@ -784,11 +826,15 @@ class BorrowRequestController extends Controller
         // there are none left. The request and its items are locked so two
         // approvals at the same moment can't both take the last units.
         $blocked = DB::transaction(function () use (&$req, $user) {
-            $req = BorrowRequest::with('items')->lockForUpdate()->find($req->id);
+            // Only locking reads until every lock is held: on MySQL the first
+            // plain read fixes what this transaction sees, and an approval
+            // finished while waiting here would be missed (overbooking).
+            $req = BorrowRequest::lockForUpdate()->find($req->id);
             if ($wrong = $this->wrongStage($req, ['pending_instructor', 'pending_appeal'], 'approved')) {
                 return $wrong;
             }
-            InventoryItem::whereIn('id', $req->items->pluck('item_id')->filter()->all())->lockForUpdate()->get();
+            $req->setRelation('items', $req->items()->lockForUpdate()->get());
+            InventoryItem::whereIn('id', $req->items->pluck('item_id')->filter()->all())->orderBy('id')->lockForUpdate()->get();
             if ($req->borrow_date) {
                 $shortfall = $this->findAvailabilityShortfall($req);
                 if ($shortfall) {
@@ -823,9 +869,6 @@ class BorrowRequestController extends Controller
         if (!$this->canReview(auth()->user(), $req)) {
             return $this->forbidden();
         }
-        if ($wrong = $this->wrongStage($req, self::BEFORE_PICKUP, 'declined')) {
-            return $wrong;
-        }
 
         $validator = Validator::make($request->all(), [
             'reason' => 'required|string',
@@ -838,12 +881,16 @@ class BorrowRequestController extends Controller
 
         $user = auth()->user();
 
-        $req->status = 'rejected';
-        $req->reject_reason = $request->reason;
-        $req->rejection_notes = $request->notes;
-        $req->rejected_at = Carbon::now();
-        $req->updated_by = $user->id;
-        $req->save();
+        $wrong = $this->advance($req, self::BEFORE_PICKUP, 'declined', function (BorrowRequest $r) use ($request, $user) {
+            $r->status = 'rejected';
+            $r->reject_reason = $request->reason;
+            $r->rejection_notes = $request->notes;
+            $r->rejected_at = Carbon::now();
+            $r->updated_by = $user->id;
+        });
+        if ($wrong) {
+            return $wrong;
+        }
 
         BorrowRequestEvent::record($req, 'rejected', $user, $request->reason);
 
@@ -863,18 +910,19 @@ class BorrowRequestController extends Controller
         if (!$this->canCancel(auth()->user(), $req)) {
             return $this->forbidden();
         }
-        // Once the items have left the lab, they must come back through a return.
-        if ($wrong = $this->wrongStage($req, self::BEFORE_PICKUP, 'cancelled')) {
-            return $wrong;
-        }
 
         $user = auth()->user();
 
-        $req->status = 'cancelled';
-        $req->cancelled_at = Carbon::now();
-        $req->cancelled_by = $user->id;
-        $req->updated_by = $user->id;
-        $req->save();
+        // Once the items have left the lab, they must come back through a return.
+        $wrong = $this->advance($req, self::BEFORE_PICKUP, 'cancelled', function (BorrowRequest $r) use ($user) {
+            $r->status = 'cancelled';
+            $r->cancelled_at = Carbon::now();
+            $r->cancelled_by = $user->id;
+            $r->updated_by = $user->id;
+        });
+        if ($wrong) {
+            return $wrong;
+        }
 
         BorrowRequestEvent::record($req, 'cancelled', $user);
 
@@ -912,12 +960,16 @@ class BorrowRequestController extends Controller
 
         $user = auth()->user();
 
-        $req->status = 'pending_appeal';
-        $req->appeal_reason = $request->reason;
-        $req->appealed_at = Carbon::now();
-        $req->appeal_count += 1;
-        $req->updated_by = $user->id;
-        $req->save();
+        $wrong = $this->advance($req, ['rejected'], 'appealed', function (BorrowRequest $r) use ($request, $user) {
+            $r->status = 'pending_appeal';
+            $r->appeal_reason = $request->reason;
+            $r->appealed_at = Carbon::now();
+            $r->appeal_count += 1;
+            $r->updated_by = $user->id;
+        });
+        if ($wrong) {
+            return $wrong;
+        }
 
         BorrowRequestEvent::record($req, 'appealed', $user, $request->reason);
 
@@ -938,17 +990,17 @@ class BorrowRequestController extends Controller
             return $this->forbidden();
         }
 
-        if ($wrong = $this->wrongStage($req, ['approved_instructor'], 'marked ready for pickup')) {
-            return $wrong;
-        }
-
         $user = auth()->user();
 
-        $req->status = 'ready_for_pickup';
-        $req->released_at = Carbon::now();
-        $req->custodian_id = $user->id;
-        $req->updated_by = $user->id;
-        $req->save();
+        $wrong = $this->advance($req, ['approved_instructor'], 'marked ready for pickup', function (BorrowRequest $r) use ($user) {
+            $r->status = 'ready_for_pickup';
+            $r->released_at = Carbon::now();
+            $r->custodian_id = $user->id;
+            $r->updated_by = $user->id;
+        });
+        if ($wrong) {
+            return $wrong;
+        }
 
         BorrowRequestEvent::record($req, 'ready_for_pickup', $user);
 
@@ -1064,17 +1116,17 @@ class BorrowRequestController extends Controller
             return $this->forbidden();
         }
 
-        // Only items that have been handed over can be returned.
-        if ($wrong = $this->wrongStage($req, ['borrowed'], 'returned')) {
-            return $wrong;
-        }
-
         $user = auth()->user();
 
-        $req->status = 'pending_return';
-        $req->returned_at = Carbon::now();
-        $req->updated_by = $user->id;
-        $req->save();
+        // Only items that have been handed over can be returned.
+        $wrong = $this->advance($req, ['borrowed'], 'returned', function (BorrowRequest $r) use ($user) {
+            $r->status = 'pending_return';
+            $r->returned_at = Carbon::now();
+            $r->updated_by = $user->id;
+        });
+        if ($wrong) {
+            return $wrong;
+        }
 
         BorrowRequestEvent::record($req, 'return_initiated', $user);
 

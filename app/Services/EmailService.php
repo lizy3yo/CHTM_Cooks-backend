@@ -14,6 +14,16 @@ class EmailService
     }
 
     /**
+     * Text people typed (names, reasons, notes, item names) as plain text in
+     * an email: never as HTML, so nobody can plant a link or an image in a
+     * message that carries the lab's name.
+     */
+    private static function text($value): string
+    {
+        return htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    /**
      * Base email template wrapper with consistent CHTM brand styling.
      */
     private static function emailTemplate(string $content): string
@@ -233,6 +243,7 @@ HTML;
     public static function sendVerificationEmail(string $email, string $firstName, string $token): bool
     {
         try {
+            $firstName = self::text($firstName);
             $verificationUrl = self::getAppUrl() . '/auth/verify-email?token=' . $token;
             
             $content = <<<HTML
@@ -279,6 +290,7 @@ HTML;
     public static function sendVerificationSuccessEmail(string $email, string $firstName): bool
     {
         try {
+            $firstName = self::text($firstName);
             $loginUrl = self::getAppUrl() . '/auth/login';
             
             $content = <<<HTML
@@ -318,6 +330,7 @@ HTML;
     public static function sendPasswordResetEmail(string $email, string $firstName, string $token): bool
     {
         try {
+            $firstName = self::text($firstName);
             $resetUrl = self::getAppUrl() . '/auth/reset-password?token=' . $token;
             
             $content = <<<HTML
@@ -364,6 +377,7 @@ HTML;
     public static function sendPasswordResetSuccessEmail(string $email, string $firstName): bool
     {
         try {
+            $firstName = self::text($firstName);
             $loginUrl = self::getAppUrl() . '/auth/login';
             
             $content = <<<HTML
@@ -404,7 +418,7 @@ HTML;
     public static function sendSignInCodeEmail(string $email, string $firstName, string $code, int $minutes): bool
     {
         try {
-            $safeName = htmlspecialchars($firstName, ENT_QUOTES, 'UTF-8');
+            $safeName = self::text($firstName);
             $content = <<<HTML
 <div class="content">
     <h2>Your sign-in code</h2>
@@ -437,15 +451,16 @@ HTML;
     {
         try {
             $to = $payload['to'];
-            $firstName = $payload['firstName'];
+            $firstName = self::text($payload['firstName']);
             $title = $payload['title'];
-            $summary = $payload['summary'];
-            $requestCode = $payload['requestCode'];
-            $statusLabel = $payload['statusLabel'];
-            $roleLabel = $payload['roleLabel'];
+            $safeTitle = self::text($title);
+            $summary = self::text($payload['summary']);
+            $requestCode = self::text($payload['requestCode']);
+            $statusLabel = self::text($payload['statusLabel']);
+            $roleLabel = self::text($payload['roleLabel']);
             $ctaPath = $payload['ctaPath'];
             $items = $payload['items'];
-            $notes = $payload['notes'] ?? null;
+            $notes = nl2br(self::text($payload['notes'] ?? ''));
             $qrRawValue = $payload['qrRawValue'] ?? null;
             $qrCaption = $payload['qrCaption'] ?? 'Present this QR code to the custodian when processing your request.';
 
@@ -474,12 +489,13 @@ HTML;
 
             $itemsMarkup = '';
             foreach ($items as $item) {
+                $item = self::text($item);
                 $itemsMarkup .= "<li style=\"margin-bottom: 8px; color: #666666;\">{$item}</li>";
             }
 
             $content = <<<HTML
 <div class="content">
-    <h2>{$title}</h2>
+    <h2>{$safeTitle}</h2>
     <p>Hi <strong>{$firstName}</strong>,</p>
     <p>{$summary}</p>
 

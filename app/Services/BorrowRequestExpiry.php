@@ -24,9 +24,16 @@ class BorrowRequestExpiry
             ->get();
 
         foreach ($stale as $req) {
-            $req->status = 'expired';
-            $req->expired_at = Carbon::now();
-            $req->save();
+            // Claim the request first: two sweeps running at once must not
+            // both close it and email everyone twice.
+            $now = Carbon::now();
+            $claimed = BorrowRequest::where('id', $req->id)
+                ->whereIn('status', ['approved_instructor', 'ready_for_pickup'])
+                ->update(['status' => 'expired', 'expired_at' => $now, 'updated_at' => $now]);
+            if (!$claimed) {
+                continue;
+            }
+            $req->refresh();
 
             BorrowRequestEvent::record($req, 'expired');
 
